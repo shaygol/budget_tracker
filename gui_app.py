@@ -34,8 +34,6 @@ from PyQt5.QtWidgets import (
 from PyQt5.QtCore import Qt, QThread, pyqtSignal, QTimer, QObject  # noqa: E402
 from PyQt5.QtGui import QFont, QDragEnterEvent, QDropEvent, QColor, QIcon  # noqa: E402
 
-from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas  # noqa: E402
-from matplotlib.figure import Figure  # noqa: E402
 
 from src.config import TRANSACTIONS_DIR, CATEGORIES_FILE_PATH, DASHBOARD_FILE_PATH, APPDATA_DIR, LOG_FILE_NAME, ARCHIVE_DIR, SUPPORTED_EXTENSIONS, APP_VERSION  # noqa: E402
 from src.file_manager import ensure_dirs, load_transaction_files, _load_transaction_file  # noqa: E402
@@ -47,6 +45,7 @@ from src.dashboard_writer import DashboardWriter  # noqa: E402
 from src.dashboard_reader import read_dashboard_records  # noqa: E402
 from src.config import get_log_level  # noqa: E402
 from src.translations import Translations  # noqa: E402
+from src.chart_widget import ChartWidget  # noqa: E402
 from src.file_utils import is_file_locked, validate_dashboard_integrity, get_user_friendly_error, check_file_permissions  # noqa: E402
 
 
@@ -853,286 +852,6 @@ class QuickStatsWidget(QWidget):
             self.top_category_value.setText("-")
 
 
-class ChartWidget(QWidget):
-    """Widget for displaying matplotlib charts."""
-
-    def __init__(self, translations: Translations, parent=None):
-        """
-        Initialize chart widget.
-
-        Args:
-            translations: Translations object for localized UI text
-            parent: Parent widget (optional)
-        """
-        super().__init__(parent)
-        self.translations = translations
-
-        layout = QVBoxLayout()
-
-        # Button layout
-        button_layout = QHBoxLayout()
-
-        # Back button (initially hidden) to return to all categories
-        self.show_all_btn = QPushButton(self.translations.get('back') or "Back")
-        self.show_all_btn.setVisible(False)
-        self.show_all_btn.clicked.connect(self.on_show_all_clicked)
-        button_layout.addWidget(self.show_all_btn)
-
-        button_layout.addStretch()
-
-        # Export button
-        export_btn = QPushButton(self.translations.get('export_chart'))
-        export_btn.clicked.connect(self.export_chart)
-        button_layout.addWidget(export_btn)
-
-        layout.addLayout(button_layout)
-
-        # Create matplotlib figure
-        self.figure = Figure(figsize=(8, 6))
-        self.canvas = FigureCanvas(self.figure)
-        layout.addWidget(self.canvas)
-
-        self.setLayout(layout)
-        self.summary_df = None
-        self.full_summary_df = None  # Store full data for "Show All"
-        self.on_show_all_callback = None  # Callback to restore full view
-
-    def update_chart(self, summary_df: pd.DataFrame, category_filter: Optional[str] = None,
-                     full_summary_df: Optional[pd.DataFrame] = None,
-                     show_all_callback: Optional[Callable] = None):
-        """
-        Update chart with new summary data.
-
-        Creates a bar chart showing monthly spending totals. Handles RTL languages
-        (Hebrew) by reversing axis and text rendering. Can filter by category.
-
-        Args:
-            summary_df: DataFrame with columns: year, month, category, subcat, monthly_amount
-            category_filter: Optional category name to filter by
-            full_summary_df: Optional full summary DataFrame for "Show All" functionality
-            show_all_callback: Optional callback function to call when "Show All" is clicked
-        """
-        try:
-            self.summary_df = summary_df
-            self.full_summary_df = full_summary_df if full_summary_df is not None else summary_df
-            self.on_show_all_callback = show_all_callback
-            self.figure.clear()
-
-            # Show/hide "Show All" button based on whether we're filtering
-            self.show_all_btn.setVisible(category_filter is not None and category_filter != "")
-
-            # Filter by category if specified
-            if category_filter and not summary_df.empty:
-                filtered_df = summary_df[summary_df['category'] == category_filter]
-                if not filtered_df.empty:
-                    # Group by month and subcategory for filtered view
-                    monthly_data = filtered_df.groupby('month')['monthly_amount'].sum()
-                else:
-                    monthly_data = pd.Series(dtype=float)
-            elif not summary_df.empty:
-                # Group by month and sum amounts (if we have data)
-                monthly_data = summary_df.groupby('month')['monthly_amount'].sum()
-            else:
-                monthly_data = pd.Series(dtype=float)
-
-            # Create data for all 12 months (1-12)
-            all_months = range(1, 13)
-            values = [monthly_data.get(m, 0.0) for m in all_months]
-
-            ax = self.figure.add_subplot(111)
-
-            # Get month names in current language for all 12 months
-            months = [self.translations.get(f'month_{m}') for m in all_months]
-
-            # Get labels in current language
-            if category_filter:
-                title = self.translations.get('year_overview_category', default=f"{self.translations.get('year_overview')} - {category_filter}", category=category_filter)
-            else:
-                title = self.translations.get('year_overview')
-            xlabel = self.translations.get('month')
-            ylabel = self.translations.get('amount')
-
-            # For RTL languages (Hebrew), we need to handle both direction and text rendering
-            if self.translations.is_rtl():
-                # 1. Reverse the order of data for RTL display (Dec -> Jan)
-                months = months[::-1]
-                values = values[::-1]
-
-                # 2. Fix text rendering by reversing strings (Matplotlib renders Hebrew LTR by default)
-                # This makes "שלום" appear correctly as "שלום" instead of "םולש" (or vice versa depending on font)
-                title = title[::-1]
-                xlabel = xlabel[::-1]
-                ylabel = ylabel[::-1]
-                months = [m[::-1] for m in months]
-
-            bars = ax.bar(months, values, color='#4CAF50')
-
-            # Add value labels on top of bars
-            for bar, val in zip(bars, values):
-                label = f"₪{val:,.0f}" if val != 0 else ""
-                if label:
-                    ax.annotate(
-                        label,
-                        xy=(bar.get_x() + bar.get_width() / 2, bar.get_height()),
-                        xytext=(0, 4),
-                        textcoords="offset points",
-                        ha='center',
-                        va='bottom',
-                        fontsize=8,
-                        color='#333333'
-                    )
-
-            ax.set_xlabel(xlabel)
-            ax.set_ylabel(ylabel)
-            ax.set_title(title)
-
-            # Rotate labels for better readability
-            ax.tick_params(axis='x', rotation=45)
-
-            # For RTL, invert x-axis so it goes right to left
-            if self.translations.is_rtl():
-                ax.invert_xaxis()
-
-            self.canvas.draw()
-        except Exception as e:
-            logger = logging.getLogger(__name__)
-            logger.error(f"Chart update error: {e}", exc_info=True)
-
-    def on_show_all_clicked(self):
-        """Handle click on 'Show All Categories' button."""
-        if self.on_show_all_callback:
-            self.on_show_all_callback()
-        elif self.full_summary_df is not None:
-            self.update_chart(self.full_summary_df, category_filter=None)
-
-    def export_chart(self):
-        """
-        Export the current chart as an image file.
-
-        Opens a file dialog to save the chart as PNG or PDF. Shows success message
-        when export completes.
-        """
-        if self.summary_df is None:
-            return
-
-        filename, _ = QFileDialog.getSaveFileName(
-            self,
-            self.translations.get('export_chart'),
-            f"budget_chart_{datetime.now().strftime('%Y%m%d')}.png",
-            "PNG Files (*.png);;PDF Files (*.pdf)"
-        )
-
-        if filename:
-            self.figure.savefig(filename, dpi=300, bbox_inches='tight')
-            QMessageBox.information(
-                self,
-                self.translations.get('success_title'),
-                self.translations.get('chart_exported')
-            )
-
-    def update_chart_by_subcategory(self, summary_df: pd.DataFrame, category: str,
-                                     full_summary_df: Optional[pd.DataFrame] = None,
-                                     show_all_callback: Optional[Callable] = None):
-        """
-        Update chart to show subcategories breakdown for a specific category.
-
-        Args:
-            summary_df: DataFrame filtered by category
-            category: Category name
-            full_summary_df: Optional full summary DataFrame for "Show All" functionality
-            show_all_callback: Optional callback function to call when "Show All" is clicked
-        """
-        try:
-            self.summary_df = summary_df
-            self.full_summary_df = full_summary_df if full_summary_df is not None else summary_df
-            self.on_show_all_callback = show_all_callback
-            self.figure.clear()
-
-            # Show "Show All" button
-            self.show_all_btn.setVisible(True)
-
-            if summary_df.empty:
-                ax = self.figure.add_subplot(111)
-                no_data_text = self.translations.get('no_data')
-                if self.translations.language == 'he':
-                    no_data_text = no_data_text[::-1]  # Reverse for RTL
-                ax.text(0.5, 0.5, no_data_text,
-                       ha='center', va='center', fontsize=14)
-                ax.axis('off')
-                self.canvas.draw()
-                return
-
-            # Group by subcategory and sum amounts
-            subcat_data = summary_df.groupby('subcat')['monthly_amount'].sum().sort_values(ascending=False)
-            
-            ax = self.figure.add_subplot(111)
-
-            # Get labels
-            breakdown_text = self.translations.get('subcategories_breakdown', default='פירוט תתי-קטגוריות')
-            
-            # For RTL languages (Hebrew)
-            if self.translations.language == 'he':
-                # Reverse Hebrew text for proper display
-                title = f"{category[::-1]} - {breakdown_text[::-1]}"
-                ylabel = self.translations.get('amount')[::-1]
-                
-                # Reverse data for RTL
-                subcats = list(reversed(subcat_data.index.tolist()))
-                # Reverse each subcategory name
-                subcats = [s[::-1] for s in subcats]
-                values = list(reversed(subcat_data.values.tolist()))
-                
-                # Create horizontal bar chart (better for Hebrew text)
-                bars = ax.barh(range(len(subcats)), values, color='#2E86AB')
-                ax.set_yticks(range(len(subcats)))
-                ax.set_yticklabels(subcats, fontsize=10)
-                ax.set_xlabel(ylabel, fontsize=12)
-                ax.set_title(title, fontsize=14, pad=20)
-                
-                # Add value labels on bars
-                for i, (bar, value) in enumerate(zip(bars, values)):
-                    ax.text(value, i, f' ₪{value:,.0f}', 
-                           va='center', ha='left', fontsize=9)
-                
-                ax.invert_yaxis()  # Highest value on top
-            else:
-                # LTR - vertical bar chart
-                title = f"{category} - {breakdown_text}"
-                ylabel = self.translations.get('amount')
-                
-                subcats = subcat_data.index.tolist()
-                values = subcat_data.values.tolist()
-                
-                bars = ax.bar(range(len(subcats)), values, color='#2E86AB')
-                ax.set_xticks(range(len(subcats)))
-                ax.set_xticklabels(subcats, rotation=45, ha='right', fontsize=10)
-                ax.set_ylabel(ylabel, fontsize=12)
-                ax.set_title(title, fontsize=14, pad=20)
-                
-                # Add value labels on top of bars
-                for bar, value in zip(bars, values):
-                    height = bar.get_height()
-                    ax.text(bar.get_x() + bar.get_width()/2., height,
-                           f'₪{value:,.0f}',
-                           ha='center', va='bottom', fontsize=9)
-
-            ax.grid(axis='x' if self.translations.language == 'he' else 'y', 
-                   alpha=0.3, linestyle='--')
-            self.figure.tight_layout()
-            self.canvas.draw()
-
-        except Exception as e:
-            logger.error(f"Error updating subcategory chart: {e}")
-            ax = self.figure.add_subplot(111)
-            error_text = f'{self.translations.get("error_occurred")}: {str(e)}'
-            if self.translations.language == 'he':
-                error_text = error_text[::-1]  # Reverse for RTL
-            ax.text(0.5, 0.5, error_text,
-                   ha='center', va='center', fontsize=12, color='red')
-            ax.axis('off')
-            self.canvas.draw()
-
-
 class FileListWidget(QListWidget):
     """Custom list widget with drag-and-drop support."""
 
@@ -1612,6 +1331,7 @@ class BudgetTrackerGUI(QMainWindow):
 
         # Chart tab
         self.chart_widget = ChartWidget(self.translations)
+        self.chart_widget.on_category_chosen = self.show_category
         self.preview_tabs.addTab(self.chart_widget, self.translations.get('chart_tab'))
 
         # Table tab with back button
@@ -1629,6 +1349,13 @@ class BudgetTrackerGUI(QMainWindow):
         self.preview_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.preview_table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
         table_layout.addWidget(self.preview_table)
+        # Enter does what a click on the current row does, only while the table has focus
+        from PyQt5.QtWidgets import QShortcut
+        from PyQt5.QtGui import QKeySequence
+        for key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            shortcut = QShortcut(QKeySequence(key), self.preview_table, context=Qt.ShortcutContext.WidgetShortcut)
+            shortcut.activated.connect(
+                lambda: self._handle_category_selection(self.preview_table.currentRow()))
 
         self.table_tab_widget.setLayout(table_layout)
         self.preview_tabs.addTab(self.table_tab_widget, self.translations.get('table_tab'))
@@ -1836,6 +1563,7 @@ class BudgetTrackerGUI(QMainWindow):
             logger.debug(f"Total amount loaded: {total_amount:,.2f}")
             if all_data:
                 self._full_dashboard_df = pd.DataFrame(all_data)
+                self.chart_widget.set_history(self._full_dashboard_df)
 
                 # Populate year selector
                 available_years = sorted(self._full_dashboard_df['year'].unique())
@@ -1860,6 +1588,7 @@ class BudgetTrackerGUI(QMainWindow):
                 self.update_dashboard_info_label()
             else:
                 self._full_dashboard_df = None
+                self.chart_widget.set_history(None)
                 self.log_viewer.add_log('INFO', 'No data found in dashboard')
             
             # Update dashboard info label even if no data
@@ -2438,6 +2167,7 @@ class BudgetTrackerGUI(QMainWindow):
         if success:
             # Store data and update year selector
             self._full_dashboard_df = summary_df
+            self.chart_widget.set_history(summary_df)
 
             available_years = sorted(summary_df['year'].unique())
             self.year_combo.blockSignals(True)
@@ -2747,19 +2477,23 @@ class BudgetTrackerGUI(QMainWindow):
             self.statusBar().showMessage(self.translations.get('showing_all_categories') or "Showing all categories")
             self.preview_tabs.setCurrentWidget(self.chart_widget)
         else:
-            # Filter by category - show subcategories breakdown
-            self.current_category_filter = category
-            filtered_df = self.last_summary_df[self.last_summary_df['category'] == category]
-            self.chart_widget.update_chart_by_subcategory(
-                filtered_df,
-                category=category,
-                full_summary_df=self.last_summary_df,
-                show_all_callback=self.show_all_categories
-            )
-            self.statusBar().showMessage(
-                self.translations.get('filtered_by_category', category=category) or f"Filtered by: {category}"
-            )
-            self.preview_tabs.setCurrentWidget(self.chart_widget)
+            self.show_category(category)
+
+    def show_category(self, category: str):
+        """Break one category down into subcategories, from a click in the table or on the chart."""
+        category = str(category)
+        self.current_category_filter = category
+        filtered_df = self.last_summary_df[self.last_summary_df['category'] == category]
+        self.chart_widget.update_chart_by_subcategory(
+            filtered_df,
+            category=category,
+            full_summary_df=self.last_summary_df,
+            show_all_callback=self.show_all_categories
+        )
+        self.statusBar().showMessage(
+            self.translations.get('filtered_by_category', category=category) or f"Filtered by: {category}"
+        )
+        self.preview_tabs.setCurrentWidget(self.chart_widget)
 
     def show_all_categories(self, switch_tab: bool = False, clear_selection: bool = False):
         """Show all categories in chart (called from Show All/back buttons)."""
