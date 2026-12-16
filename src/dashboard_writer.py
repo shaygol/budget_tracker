@@ -177,6 +177,25 @@ class DashboardWriter:
         category_ranges = self._get_category_row_ranges(ws)
         existing_map = self._build_subcat_location_map(ws, category_ranges)
 
+        # Collect the cells that already hold data, so each month's prompt can list them
+        conflicts_by_month = {}
+        for _, row in df.iterrows():
+            cat = row['category']
+            subcat = row['subcat']
+            month = str(int(row['month']))
+
+            if (cat, subcat) not in existing_map:
+                continue
+
+            cell_value = ws.cell(row=existing_map[(cat, subcat)], column=month_columns[month] + 1).value
+            if cell_value is not None and cell_value != 0 and cell_value != "":
+                conflicts_by_month.setdefault(f"{year}-{month}", []).append({
+                    'category': cat,
+                    'subcat': subcat,
+                    'existing': cell_value,
+                    'new': row['monthly_amount']
+                })
+
         for _, row in df.iterrows():
             cat = row['category']
             subcat = row['subcat']
@@ -202,7 +221,8 @@ class DashboardWriter:
             if existing_value is not None and existing_value != 0 and existing_value != "":
                 month_key = f"{year}-{month}"
                 if month_key not in self.user_decisions:
-                    decision = self._prompt_user_decision(month_key, self.conflict_resolver)
+                    conflicts = conflicts_by_month.get(month_key, [])
+                    decision = self._prompt_user_decision(month_key, self.conflict_resolver, conflicts)
                     self.user_decisions[month_key] = decision
                 else:
                     decision = self.user_decisions[month_key]
@@ -237,12 +257,23 @@ class DashboardWriter:
         logger.info(f"Dashboard sheet populated for year {year}")
 
 
-    def _prompt_user_decision(self, month_key: str, conflict_resolver: Optional[Callable[[str], str]] = None) -> str:
+    def _prompt_user_decision(self, month_key: str, conflict_resolver: Optional[Callable] = None, conflicts_info: list = None) -> str:
         # Use callback if provided (GUI mode), otherwise use input (CLI mode)
         if conflict_resolver:
-            return conflict_resolver(month_key)
+            import inspect
+            sig = inspect.signature(conflict_resolver)
+            if len(sig.parameters) >= 2:
+                return conflict_resolver(month_key, conflicts_info)
+            else:
+                return conflict_resolver(month_key)
 
         print(f"\nData already exists for {month_key}. Choose how to handle it:")
+        if conflicts_info:
+            print(f"Conflicts ({len(conflicts_info)} found):")
+            for c in conflicts_info[:3]:
+                print(f"  {c['category']} -> {c['subcat']}: Existing {c['existing']}, New {c['new']}")
+            if len(conflicts_info) > 3:
+                print(f"  ... and {len(conflicts_info) - 3} more")
         print("1. Override existing data")
         print("2. Add to existing data")
         print("3. Skip this month")
