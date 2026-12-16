@@ -1,5 +1,4 @@
 import argparse
-import pandas as pd
 from src.file_manager import ensure_dirs
 from src.logger import setup_logging
 from src.file_manager import load_transaction_files
@@ -21,8 +20,7 @@ def main_cli():
             return
 
         normalizer = Normalizer()
-        df = pd.concat(dfs, ignore_index=True)
-        df = normalizer.normalize(df)
+        df = normalizer.normalize_files(dfs)
 
         cat_mgr = CategoryManager(CATEGORIES_FILE_PATH, DASHBOARD_FILE_PATH)
         df = cat_mgr.map_categories(df)

@@ -66,3 +66,64 @@ def test_normalizer_sorts_by_date():
     assert len(result) == 3
     assert 'year' in result.columns
     assert 'month' in result.columns
+
+
+def test_files_with_different_column_names_all_keep_their_rows():
+    """A bank export and a card-company export processed together."""
+    bank = pd.DataFrame({
+        'תאריך': ['01-11-2026', '02-11-2026'],
+        'שם בית עסק': ['Store', 'Pharmacy'],
+        'סכום חיוב בש"ח': [10.0, 20.0],
+        'source_file': 'bank.xlsx',
+    })
+    card = pd.DataFrame({
+        'תאריך עסקה': ['03-11-2026'],
+        'שם בית העסק': ['Bakery'],
+        'סכום חיוב': [5.0],
+        'source_file': 'card.xlsx',
+    })
+
+    result = Normalizer().normalize_files([bank, card])
+
+    assert result['merchant'].tolist() == ['Store', 'Pharmacy', 'Bakery']
+    assert result['amount'].sum() == 35.0
+    assert result['source_file'].tolist() == ['bank.xlsx', 'bank.xlsx', 'card.xlsx']
+
+
+def test_file_without_required_columns_is_named_in_the_error():
+    bad = pd.DataFrame({'something': [1], 'source_file': 'bad.xlsx'})
+
+    with pytest.raises(ValueError, match='bad.xlsx'):
+        Normalizer().normalize_files([bad])
+
+
+def _card_export(rows):
+    """A card export that lists the deal amount before the charged amount."""
+    return pd.DataFrame(rows, columns=['תאריך רכישה', 'שם בית עסק', 'סכום עסקה', 'מטבע עסקה',
+                                       'סכום חיוב', 'מטבע חיוב'])
+
+
+def test_charged_amount_wins_over_foreign_deal_amount():
+    df = _card_export([['01/11/2025', 'A', 12000.0, '¥', 270.5, '₪']])
+
+    result = Normalizer().normalize(df)
+
+    assert result['amount'].tolist() == [270.5]
+
+
+def test_deal_without_charged_amount_is_kept_only_in_shekels():
+    df = _card_export([
+        ['01/11/2025', 'A', 50.0, '₪', None, None],
+        ['02/11/2025', 'B', 9000.0, '¥', None, None],
+    ])
+
+    result = Normalizer().normalize(df)
+
+    assert result['merchant'].tolist() == ['A']
+    assert result['amount'].tolist() == [50.0]
+
+
+def test_deal_amount_is_used_when_it_is_the_only_amount():
+    df = pd.DataFrame([['01/11/2025', 'A', 80.0]], columns=['תאריך עסקה', 'שם בית עסק', 'סכום עסקה'])
+
+    assert Normalizer().normalize(df)['amount'].tolist() == [80.0]

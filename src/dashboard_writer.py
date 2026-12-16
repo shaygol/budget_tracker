@@ -8,9 +8,9 @@ from openpyxl.workbook import Workbook
 from openpyxl.styles import Alignment, Font
 from openpyxl.worksheet.worksheet import Worksheet
 from src.config import TEMPLATE_SHEET_NAME, DASHBOARD_BACKUP_DIR
+from src.dashboard_reader import is_summary_label
 
 logger = logging.getLogger(__name__)
-SUMMARY_LABELS = {"Summary", "סיכום"}
 
 
 class DashboardWriter:
@@ -231,6 +231,13 @@ class DashboardWriter:
                     logger.debug(f"Overriding cell {cell.coordinate} with {amount}")
                     cell.value = amount
                 elif decision == "add":
+                    if isinstance(existing_value, str) and existing_value.startswith('='):
+                        # Extend the formula, so the earlier amounts stay in the cell
+                        cell.value = f"{existing_value}{'+' if amount >= 0 else '-'}{round(abs(float(amount)), 2)}"
+                        logger.debug(f"Adding to cell {cell.coordinate}: {cell.value}")
+                        cell.alignment = Alignment(horizontal="center", vertical="center")
+                        cell.font = Font(bold=False)
+                        continue
                     try:
                         new_val = float(existing_value) + amount
                         logger.debug(f"Adding to cell {cell.coordinate}: {existing_value} + {amount} = {new_val}")
@@ -342,12 +349,12 @@ class DashboardWriter:
                 and merged_range.min_row == merged_range.max_row
             ):
                 value = ws.cell(row=merged_range.min_row, column=1).value
-                if isinstance(value, str) and value.strip() in SUMMARY_LABELS:
+                if is_summary_label(value):
                     return merged_range.min_row
 
         for row_idx in range(2, ws.max_row + 1):
             value = ws.cell(row=row_idx, column=1).value
-            if isinstance(value, str) and value.strip() in SUMMARY_LABELS:
+            if is_summary_label(value):
                 return row_idx
 
         return None
