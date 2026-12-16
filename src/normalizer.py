@@ -6,6 +6,10 @@ from src.config import FILE_HEADER_KEYWORDS
 
 logger = logging.getLogger(__name__)
 
+# The price of the deal, possibly in a foreign currency, as opposed to the amount charged.
+DEAL_AMOUNT = 'סכום עסקה'
+DEAL_CURRENCY = 'מטבע עסקה'
+
 class Normalizer:
     """
     Generic, extensible normalizer for transaction DataFrames.
@@ -52,7 +56,10 @@ class Normalizer:
         mapping: dict[str, str] = {}
         assigned_fields = set()
 
-        for col in cols:
+        # A file can list both the deal amount and the charged amount; the deal amount goes last
+        # so that the charged one is mapped whenever it exists.
+        deal = DEAL_AMOUNT.replace(" ", "")
+        for col in sorted(cols, key=lambda c: self._clean_name(c).replace(" ", "") == deal):
             clean = self._clean_name(col).replace(" ", "").lower()
             field = self._alias_map.get(clean)
             if field and field not in assigned_fields:
@@ -76,6 +83,24 @@ class Normalizer:
     @staticmethod
     def _parse_str(series: pd.Series) -> pd.Series:
         return series.astype(str).str.strip()
+
+    def normalize_files(self, dfs: list[pd.DataFrame]) -> pd.DataFrame:
+        """
+        Normalize each file on its own, then combine the results.
+
+        Files name their columns differently and each field is mapped only once,
+        so combining the raw frames first drops every row of all but one format.
+        """
+        results = []
+        for df in dfs:
+            name = df['source_file'].iloc[0] if 'source_file' in df.columns and len(df) else 'unknown file'
+            try:
+                result = self.normalize(df)
+            except ValueError as e:
+                raise ValueError(f"{name}: {e}") from e
+            logger.info(f"{name}: {len(result)} transaction(s)")
+            results.append(result)
+        return pd.concat(results, ignore_index=True)
 
     def normalize(self, df: pd.DataFrame) -> pd.DataFrame:
         # 1. Clean column names
@@ -110,6 +135,11 @@ class Normalizer:
                 f"\nPlease ensure your Excel file has the correct column headers.\n"
                 f"Available columns in file: {', '.join(df.columns)}"
             )
+
+        # A shekel deal with no charged amount yet still counts. A foreign one has no amount in shekels.
+        if DEAL_AMOUNT in df.columns and DEAL_CURRENCY in df.columns:
+            shekel_deals = df[DEAL_AMOUNT].where(df[DEAL_CURRENCY] == '₪')
+            df['amount'] = df['amount'].where(df['amount'].notna(), shekel_deals)
 
         # 4. Drop rows missing any mandatory field
         before_drop = len(df)

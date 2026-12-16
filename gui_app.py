@@ -44,6 +44,7 @@ from src.normalizer import Normalizer  # noqa: E402
 from src.category_manager import CategoryManager  # noqa: E402
 from src.previewer import Previewer  # noqa: E402
 from src.dashboard_writer import DashboardWriter  # noqa: E402
+from src.dashboard_reader import read_dashboard_records  # noqa: E402
 from src.config import get_log_level  # noqa: E402
 from src.translations import Translations  # noqa: E402
 from src.file_utils import is_file_locked, validate_dashboard_integrity, get_user_friendly_error, check_file_permissions  # noqa: E402
@@ -91,6 +92,7 @@ class ProcessThread(QThread):
         self.category_response = None
         self.response_ready = False
         self._should_stop = False
+        self.imported_files = set()
 
         # Timeout handling
         self.timeout_timer = QTimer()
@@ -126,8 +128,8 @@ class ProcessThread(QThread):
             # Normalize
             self.log_message.emit('INFO', 'Normalizing transactions...')
             normalizer = Normalizer()
-            df = pd.concat(dfs, ignore_index=True)
-            df = normalizer.normalize(df)
+            df = normalizer.normalize_files(dfs)
+            self.imported_files = set(df['source_file'])
             self.log_message.emit('INFO', f'Normalized {len(df)} transactions')
 
             if self._should_stop:
@@ -1793,66 +1795,7 @@ class BudgetTrackerGUI(QMainWindow):
             self.log_viewer.add_log('INFO', 'Loading existing dashboard data...')
             logger.debug("File exists, loading...")
 
-            # Read all sheets except template
-            import openpyxl
-            wb = openpyxl.load_workbook(DASHBOARD_FILE_PATH, data_only=True)
-            logger.debug(f"Workbook loaded. Sheets: {wb.sheetnames}")
-            try:
-                all_data = []
-                for sheet_name in wb.sheetnames:
-                    if sheet_name.lower() == 'template':
-                        continue
-
-                    ws = wb[sheet_name]
-
-                    # Try to parse as year
-                    try:
-                        year = int(sheet_name)
-                    except ValueError:
-                        continue
-
-                    # Read data from sheet
-                    row_count = 0
-
-                    # Track last category/subcategory for merged cells
-                    last_category = None
-                    last_subcat = None
-
-                    # Iterate through rows starting from row 2
-                    for row_idx in range(2, ws.max_row + 1):
-                        # Read category and subcategory
-                        category_val = ws.cell(row=row_idx, column=1).value
-                        subcat_val = ws.cell(row=row_idx, column=2).value
-
-                        # Use last value if current is None (for merged cells)
-                        if category_val:
-                            last_category = category_val
-                        if subcat_val:
-                            last_subcat = subcat_val
-
-                        category = last_category
-                        subcat = last_subcat
-
-                        # Skip summary rows to avoid double-counting
-                        if not category or not subcat or 'סיכום' in str(category):
-                            continue
-
-                        # Read each month (columns 3-14 = C-N = Jan-Dec)
-                        for month in range(1, 13):
-                            col_idx = month + 2  # month 1 = column 3 (C), month 12 = column 14 (N)
-                            amount = ws.cell(row=row_idx, column=col_idx).value
-
-                            if amount and isinstance(amount, (int, float)) and amount != 0:
-                                all_data.append({
-                                    'year': year,
-                                    'month': month,
-                                    'category': str(category),
-                                    'subcat': str(subcat),
-                                    'monthly_amount': float(amount)
-                                })
-                                row_count += 1
-            finally:
-                wb.close()
+            all_data = read_dashboard_records(DASHBOARD_FILE_PATH)
 
             total_amount = sum(d['monthly_amount'] for d in all_data)
             logger.debug(f"Total records found: {len(all_data)}")
@@ -2531,6 +2474,20 @@ class BudgetTrackerGUI(QMainWindow):
 
             # Only record hashes and archive files when the dashboard was written successfully
             if dashboard_ok:
+                # A file that failed to load or gave no transactions stays in the folder
+                skipped = [fp.name for fp in self._pending_files if fp.name not in self.thread.imported_files]
+                if skipped:
+                    self._pending_files = [fp for fp in self._pending_files if fp.name not in skipped]
+                    self._pending_hashes = {
+                        h: entry for h, entry in self._pending_hashes.items() if entry['filename'] not in skipped
+                    }
+                    self.log_viewer.add_log('WARNING', f'Not imported: {", ".join(skipped)}')
+                    QMessageBox.warning(
+                        self,
+                        self.translations.get('warning_title'),
+                        self.translations.get('files_not_imported', files="\n".join(skipped))
+                    )
+
                 if hasattr(self, '_pending_hashes') and self._pending_hashes:
                     from src.file_manager import _load_processed_hashes, _save_processed_hashes
                     hashes = _load_processed_hashes()

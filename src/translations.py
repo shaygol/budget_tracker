@@ -28,6 +28,7 @@ class Translations:
         'process_transactions': 'עבד עסקאות',
         'processing': 'מעבד...',
         'processing_complete': 'עיבוד הושלם',
+        'files_not_imported': 'הקבצים הבאים לא יובאו ונשארו בתיקייה:\n{files}',
 
         # Category learning
         'new_merchant': 'בית עסק חדש: {merchant}',
@@ -159,6 +160,7 @@ class Translations:
         'process_transactions': 'Process Transactions',
         'processing': 'Processing...',
         'processing_complete': 'Processing Complete',
+        'files_not_imported': 'These files were not imported and stayed in the folder:\n{files}',
 
         # Category learning
         'new_merchant': 'New Merchant: {merchant}',

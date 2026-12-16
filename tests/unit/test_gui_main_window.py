@@ -2,6 +2,7 @@
 Tests for main window GUI components.
 """
 import pytest
+import pandas as pd
 import gui_app as gui_module
 from PyQt5.QtWidgets import QApplication, QMessageBox
 from PyQt5.QtCore import Qt
@@ -142,3 +143,33 @@ class TestBudgetTrackerGUI:
         assert gui_window.file_list.count() == 1
         assert gui_window.file_list.item(0).text() == source_pdf.name
 
+
+    def test_only_imported_files_are_archived_and_recorded(self, gui_window, tmp_path, monkeypatch):
+        """A file that gave no transactions stays in the folder and is not marked processed."""
+        imported = gui_module.TRANSACTIONS_DIR / 'good.xlsx'
+        failed = gui_module.TRANSACTIONS_DIR / 'failed.pdf'
+        imported.write_bytes(b'good')
+        failed.write_bytes(b'failed')
+
+        saved_hashes, archived, warnings = {}, [], []
+        monkeypatch.setattr('src.file_manager._load_processed_hashes', lambda: {})
+        monkeypatch.setattr('src.file_manager._save_processed_hashes', saved_hashes.update)
+        monkeypatch.setattr('src.file_manager.archive_files', archived.append)
+        monkeypatch.setattr(gui_module.DashboardWriter, 'update', lambda *a, **k: None)
+        monkeypatch.setattr(gui_module, 'is_file_locked', lambda path: False)
+        monkeypatch.setattr(QMessageBox, 'information', lambda *a, **k: None)
+        monkeypatch.setattr(QMessageBox, 'warning', lambda *a, **k: warnings.append(a[2]))
+        monkeypatch.setattr(gui_window, 'update_preview_table', lambda df: None)
+        monkeypatch.setattr(gui_window, 'load_dashboard_data', lambda: None)
+
+        gui_window.thread = type('Thread', (), {'imported_files': {'good.xlsx'}})()
+        gui_window._pending_files = [imported, failed]
+        gui_window._pending_hashes = {'h1': {'filename': 'good.xlsx'}, 'h2': {'filename': 'failed.pdf'}}
+
+        summary = pd.DataFrame([{'year': 2026, 'month': 1, 'category': 'Car', 'subcat': 'Fuel',
+                                 'monthly_amount': 10.0}])
+        gui_window.processing_finished(summary, True)
+
+        assert archived == ['good.xlsx']
+        assert list(saved_hashes) == ['h1']
+        assert any('failed.pdf' in text for text in warnings)
