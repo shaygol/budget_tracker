@@ -28,7 +28,8 @@ from PyQt5.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QPushButton, QLabel, QListWidget, QTabWidget, QTableWidget,
     QTableWidgetItem, QProgressBar, QFileDialog, QMessageBox,
-    QDialog, QComboBox, QDialogButtonBox, QTextEdit, QHeaderView, QLineEdit
+    QDialog, QComboBox, QDialogButtonBox, QTextEdit, QHeaderView, QLineEdit,
+    QCompleter, QListView
 )  # noqa: E402
 from PyQt5.QtCore import Qt, QThread, pyqtSignal, QTimer, QObject  # noqa: E402
 from PyQt5.QtGui import QFont, QDragEnterEvent, QDropEvent, QColor, QIcon  # noqa: E402
@@ -36,8 +37,8 @@ from PyQt5.QtGui import QFont, QDragEnterEvent, QDropEvent, QColor, QIcon  # noq
 from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas  # noqa: E402
 from matplotlib.figure import Figure  # noqa: E402
 
-from src.config import TRANSACTIONS_DIR, CATEGORIES_FILE_PATH, DASHBOARD_FILE_PATH, OUTPUT_DIR, LOG_FILE_NAME, ARCHIVE_DIR  # noqa: E402
-from src.file_manager import ensure_dirs, load_transaction_files  # noqa: E402
+from src.config import TRANSACTIONS_DIR, CATEGORIES_FILE_PATH, DASHBOARD_FILE_PATH, APPDATA_DIR, LOG_FILE_NAME, ARCHIVE_DIR, SUPPORTED_EXTENSIONS, APP_VERSION  # noqa: E402
+from src.file_manager import ensure_dirs, load_transaction_files, _load_transaction_file  # noqa: E402
 from src.logger import setup_logging  # noqa: E402
 from src.normalizer import Normalizer  # noqa: E402
 from src.category_manager import CategoryManager  # noqa: E402
@@ -169,7 +170,7 @@ class ProcessThread(QThread):
             self.log_message.emit('ERROR', f"Data error: {str(e)}")
             self.error.emit(error_msg)
         except Exception as e:
-            error_details = f"{str(e)}\\n\\n{traceback.format_exc()}"
+            error_details = f"{str(e)}\n\n{traceback.format_exc()}"
             error_msg = get_user_friendly_error(e)
             self.log_message.emit('ERROR', error_details)
             self.error.emit(error_msg)
@@ -213,24 +214,38 @@ class ProcessThread(QThread):
         df['category'] = df['merchant'].map(lambda m: cat_mgr.category_map.get(m, [None, None])[0])
         df['subcat'] = df['merchant'].map(lambda m: cat_mgr.category_map.get(m, [None, None])[1])
 
-        # Include merchants that are either:
-        # 1. Not in category_map at all, OR
-        # 2. From default categories only (not user-confirmed)
-        default_map = cat_mgr._load_default_categories()
-        user_map = cat_mgr._load_user_categories()
-        
-        unknown = [
-            m for m in df['merchant'].unique()
-            if m and (
-                m not in cat_mgr.category_map or
-                (m in default_map and m not in user_map)
-            )
-        ]
-
         flat_choices = [
             (cat, sub)
             for cat, subs in cat_mgr.valid_categories.items()
             for sub in subs
+        ]
+        valid_pairs = set(flat_choices)
+
+        # Detect merchants mapped to categories that no longer exist in the template
+        stale = [
+            m for m in df['merchant'].unique()
+            if m and m in cat_mgr.category_map
+            and (cat_mgr.category_map[m][0], cat_mgr.category_map[m][1]) not in valid_pairs
+        ]
+        for merchant in stale:
+            old_cat, old_sub = cat_mgr.category_map[merchant]
+            self.log_message.emit('WARNING', f'Stale mapping: {merchant} -> {old_cat}/{old_sub} (not in template)')
+
+        # Include merchants that need user input:
+        # 1. Not in category_map at all
+        # 2. Mapped to stale categories no longer in the template
+        # 3. Mapped only by defaults and not explicitly confirmed by user yet
+        default_map = cat_mgr._load_default_categories()
+        confirmed_defaults = getattr(cat_mgr, "_explicit_user_merchants", set())
+        stale_set = set(stale)
+
+        unknown = [
+            m for m in df['merchant'].unique()
+            if m and (
+                m not in cat_mgr.category_map
+                or m in stale_set
+                or (m in default_map and m not in confirmed_defaults)
+            )
         ]
 
         total_unknown = len(unknown)
@@ -278,6 +293,7 @@ class ProcessThread(QThread):
             if self.category_response:
                 cat, sub = self.category_response
                 cat_mgr.category_map[merchant] = [cat, sub]
+                cat_mgr.mark_user_confirmed(merchant)
                 df.loc[df['merchant'] == merchant, 'category'] = cat
                 df.loc[df['merchant'] == merchant, 'subcat'] = sub
                 self.log_message.emit('INFO', f'Mapped {merchant} -> {cat}/{sub}')
@@ -349,22 +365,30 @@ class CategoryDialog(QDialog):
                 sample_label.setFont(QFont('Arial', 9))
                 layout.addWidget(sample_label)
 
-        # Category dropdown
+        # Category dropdown with real filtering
         category_label = QLabel(self.translations.get('category') + ":")
         layout.addWidget(category_label)
 
         self.category_combo = QComboBox()
-        self.category_combo.setEditable(True)  # Enable search/filter
+        self.category_combo.setEditable(True)
+        self.category_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
         self.category_combo.lineEdit().setPlaceholderText(self.translations.get('search') or "Search...")
 
-        # Add categories sorted alphabetically
         sorted_categories = sorted(self.category_structure.keys())
         for cat in sorted_categories:
             self.category_combo.addItem(cat, cat)
 
-        # Connect category change to update subcategory dropdown
+        completer = QCompleter(sorted_categories, self)
+        completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+        completer.setFilterMode(Qt.MatchFlag.MatchContains)
+        completer.setCompletionMode(QCompleter.CompletionMode.PopupCompletion)
+        popup = QListView()
+        if self.translations.is_rtl():
+            popup.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
+        completer.setPopup(popup)
+        self.category_combo.setCompleter(completer)
+
         self.category_combo.currentIndexChanged.connect(self.on_category_changed)
-        self.category_combo.lineEdit().textChanged.connect(self.filter_categories)
         layout.addWidget(self.category_combo)
 
         # Subcategory dropdown
@@ -432,15 +456,6 @@ class CategoryDialog(QDialog):
                 sub_index = self.subcategory_combo.findData(sub)
                 if sub_index >= 0:
                     self.subcategory_combo.setCurrentIndex(sub_index)
-
-    def filter_categories(self, text: str):
-        """Filter category dropdown based on search text."""
-        for i in range(self.category_combo.count()):
-            item_text = self.category_combo.itemText(i)
-            self.category_combo.setItemData(i, item_text)  # Store original text
-            _match = text.lower() in item_text.lower() if text else True
-            # Note: QComboBox doesn't support hiding items directly
-            # The editable combo will filter as user types
 
     def on_category_changed(self, index: int):
         """Update subcategory dropdown when category selection changes."""
@@ -699,28 +714,53 @@ class LogViewerWidget(QWidget):
             handler.setLevel(LOG_LEVEL_MAP[level_name])
 
 
-class LogViewerHandler(logging.Handler, QObject):
-    """
-    Logging handler that forwards log records to the GUI log viewer.
-    """
+class _LogSignalEmitter(QObject):
+    """Qt signal bridge for forwarding log records to the viewer."""
     log_signal = pyqtSignal(str, str)
 
+
+class LogViewerHandler(logging.Handler):
+    """Logging handler that forwards log records to the GUI log viewer."""
+
     def __init__(self, viewer: LogViewerWidget):
-        QObject.__init__(self)
-        logging.Handler.__init__(self)
-        self.log_signal.connect(viewer.add_log)
+        super().__init__()
+        self._emitter = _LogSignalEmitter()
+        self._viewer = viewer
+        self._is_closed = False
+        self._emitter.log_signal.connect(viewer.add_log)
 
     def emit(self, record: logging.LogRecord):
+        if self._is_closed or self._emitter is None:
+            return
+
         try:
             msg = self.format(record)
-            # Check if the widget still exists before emitting
-            if hasattr(self, 'log_signal'):
-                self.log_signal.emit(record.levelname, msg)
+            self._emitter.log_signal.emit(record.levelname, msg)
         except RuntimeError:
             # Widget has been deleted, ignore
             pass
         except Exception:
             self.handleError(record)
+
+    def close(self):
+        """Disconnect Qt resources before logging shutdown runs."""
+        self._is_closed = True
+
+        if self._emitter is not None:
+            try:
+                self._emitter.log_signal.disconnect()
+            except (TypeError, RuntimeError):
+                pass
+
+            if QApplication.instance() is not None:
+                try:
+                    self._emitter.deleteLater()
+                except RuntimeError:
+                    pass
+
+        self._emitter = None
+        self._viewer = None
+        super().close()
 
 
 class QuickStatsWidget(QWidget):
@@ -1120,7 +1160,7 @@ class FileListWidget(QListWidget):
         """
         Handle file drop event.
 
-        Extracts Excel file paths from dropped URLs and emits files_dropped signal.
+        Extracts supported transaction file paths from dropped URLs and emits files_dropped signal.
 
         Args:
             event: Drop event
@@ -1128,7 +1168,7 @@ class FileListWidget(QListWidget):
         files = []
         for url in event.mimeData().urls():
             file_path = url.toLocalFile()
-            if file_path.endswith(('.xlsx', '.xls')):
+            if file_path.lower().endswith(tuple(SUPPORTED_EXTENSIONS)):
                 files.append(file_path)
 
         if files:
@@ -1364,10 +1404,10 @@ class BudgetTrackerGUI(QMainWindow):
         # Initialize translations
         self.translations = Translations(language)
 
-        # Setup logging
-        ensure_dirs([OUTPUT_DIR])
+        # Setup logging and ensure directories exist
+        ensure_dirs([APPDATA_DIR, TRANSACTIONS_DIR])
         from src.config import get_log_level
-        setup_logging(OUTPUT_DIR, LOG_FILE_NAME, log_level=get_log_level())
+        setup_logging(APPDATA_DIR, LOG_FILE_NAME, log_level=get_log_level())
 
         # Initialize UI
         self.init_ui()
@@ -1450,7 +1490,7 @@ class BudgetTrackerGUI(QMainWindow):
         (chart, table, logs, archive), action buttons, and status bar. Sets RTL
         layout for Hebrew language. Loads dashboard data and performs startup validation.
         """
-        self.setWindowTitle(self.translations.get('app_title'))
+        self.setWindowTitle(f"{self.translations.get('app_title')} v{APP_VERSION}")
         
         # Set default window size
         self.resize(1200, 800)
@@ -1548,6 +1588,22 @@ class BudgetTrackerGUI(QMainWindow):
         # Quick stats widget
         self.quick_stats = QuickStatsWidget(self.translations)
         main_layout.addWidget(self.quick_stats)
+
+        # Year selector
+        year_selector_layout = QHBoxLayout()
+        year_selector_label = QLabel(self.translations.get('select_year'))
+        year_selector_label.setFont(QFont('Arial', 10))
+        year_selector_layout.addWidget(year_selector_label)
+
+        self.year_combo = QComboBox()
+        self.year_combo.setFixedWidth(120)
+        self.year_combo.addItem(self.translations.get('all_years'), 'all')
+        self.year_combo.currentIndexChanged.connect(self.on_year_changed)
+        year_selector_layout.addWidget(self.year_combo)
+        year_selector_layout.addStretch()
+        main_layout.addLayout(year_selector_layout)
+
+        self._full_dashboard_df = None
 
         # Preview tabs
         self.preview_tabs = QTabWidget()
@@ -1674,13 +1730,13 @@ class BudgetTrackerGUI(QMainWindow):
 
     def import_dropped_files(self, files: List[str]):
         """Import files dropped via drag and drop with duplicate detection."""
-        from src.validators import validate_excel_file, ValidationError
+        from src.validators import validate_transaction_file, ValidationError
         count, errors, duplicates = 0, [], []
 
         for file_path in files:
             try:
                 src = Path(file_path)
-                validate_excel_file(src)
+                validate_transaction_file(src)
                 
                 # Calculate hash
                 src_hash = calculate_file_hash(src)
@@ -1836,37 +1892,31 @@ class BudgetTrackerGUI(QMainWindow):
             logger.debug(f"Total records found: {len(all_data)}")
             logger.debug(f"Total amount loaded: {total_amount:,.2f}")
             if all_data:
-                summary_df = pd.DataFrame(all_data)
+                self._full_dashboard_df = pd.DataFrame(all_data)
 
-                # Filter to current year only
+                # Populate year selector
+                available_years = sorted(self._full_dashboard_df['year'].unique())
+                self.year_combo.blockSignals(True)
+                self.year_combo.clear()
+                self.year_combo.addItem(self.translations.get('all_years'), 'all')
+                for y in available_years:
+                    self.year_combo.addItem(str(int(y)), int(y))
+                # Default to current year if available
                 import datetime
                 current_year = datetime.datetime.now().year
-                summary_df = summary_df[summary_df['year'] == current_year]
+                current_year_idx = self.year_combo.findData(current_year)
+                if current_year_idx >= 0:
+                    self.year_combo.setCurrentIndex(current_year_idx)
+                self.year_combo.blockSignals(False)
 
-                if not summary_df.empty:
-                    self.log_viewer.add_log('INFO', f'Loaded {len(summary_df)} records from dashboard ({current_year})')
+                # Display data for selected year
+                self._apply_year_filter()
 
-                    # Update displays
-                    self.update_preview_table(summary_df)
-                    self.chart_widget.update_chart(summary_df)
-                    self.quick_stats.update_stats(summary_df)
+                self.log_viewer.add_log('INFO', 'Dashboard data loaded successfully')
 
-                    # Update chart tab title
-                    years = sorted(summary_df['year'].unique())
-                    year_str = ", ".join(map(str, years))
-                    self.preview_tabs.setTabText(self.preview_tabs.indexOf(self.chart_widget),
-                                                 f"{self.translations.get('chart_tab')} ({year_str})")
-                    # Keep table tab title in sync with years
-                    self.preview_tabs.setTabText(self.preview_tabs.indexOf(self.table_tab_widget),
-                                                 f"{self.translations.get('table_tab')} ({year_str})")
-
-                    self.log_viewer.add_log('INFO', 'Dashboard data loaded successfully')
-                    
-                    # Update dashboard info label
-                    self.update_dashboard_info_label()
-                else:
-                    self.log_viewer.add_log('INFO', f'No data found for current year ({current_year})')
+                self.update_dashboard_info_label()
             else:
+                self._full_dashboard_df = None
                 self.log_viewer.add_log('INFO', 'No data found in dashboard')
             
             # Update dashboard info label even if no data
@@ -1888,6 +1938,37 @@ class BudgetTrackerGUI(QMainWindow):
             error_msg = get_user_friendly_error(e)
             self.log_viewer.add_log('WARNING', f'Failed to load dashboard data: {str(e)}')
             QMessageBox.warning(self, self.translations.get('warning_title'), error_msg)
+
+    def on_year_changed(self, index: int):
+        """Handle year selector change."""
+        self._apply_year_filter()
+
+    def _apply_year_filter(self):
+        """Filter dashboard displays by the selected year."""
+        if self._full_dashboard_df is None or self._full_dashboard_df.empty:
+            return
+
+        selected = self.year_combo.currentData()
+        if selected == 'all' or selected is None:
+            summary_df = self._full_dashboard_df
+        else:
+            summary_df = self._full_dashboard_df[self._full_dashboard_df['year'] == selected]
+
+        if summary_df.empty:
+            return
+
+        self.update_preview_table(summary_df)
+        self.chart_widget.update_chart(summary_df)
+        self.quick_stats.update_stats(summary_df)
+
+        years = sorted(summary_df['year'].unique())
+        year_str = ", ".join(map(str, [int(y) for y in years]))
+        self.preview_tabs.setTabText(self.preview_tabs.indexOf(self.chart_widget),
+                                     f"{self.translations.get('chart_tab')} ({year_str})")
+        self.preview_tabs.setTabText(self.preview_tabs.indexOf(self.table_tab_widget),
+                                     f"{self.translations.get('table_tab')} ({year_str})")
+
+        self.log_viewer.add_log('INFO', f'Displaying data for: {year_str}')
 
     def toggle_language(self):
         """
@@ -1969,38 +2050,43 @@ class BudgetTrackerGUI(QMainWindow):
             return
         
         try:
-            # Try to read and normalize the file
-            df = pd.read_excel(file_path)
-            normalizer = Normalizer()
-            df = normalizer.normalize(df)
-            
-            # Calculate statistics
-            count = len(df)
-            total = df['amount'].sum()
-            
-            # Get date range
-            if 'transaction_date' in df.columns and not df.empty:
-                min_date = df['transaction_date'].min()
-                max_date = df['transaction_date'].max()
-                if pd.notna(min_date) and pd.notna(max_date):
-                    date_range = f"{min_date:%m/%Y} - {max_date:%m/%Y}"
+            # Load file with automatic header row detection
+            df = _load_transaction_file(file_path)
+            if df is None:
+                self.file_preview_label.setText("")
+                return
+
+            # Try full normalization for rich preview, fall back to basic stats
+            try:
+                normalizer = Normalizer()
+                norm_df = normalizer.normalize(df)
+                count = len(norm_df)
+                total = norm_df['amount'].sum()
+
+                date_range = ""
+                if 'transaction_date' in norm_df.columns and not norm_df.empty:
+                    min_date = norm_df['transaction_date'].min()
+                    max_date = norm_df['transaction_date'].max()
+                    if pd.notna(min_date) and pd.notna(max_date):
+                        date_range = f" | 📅 {min_date:%m/%Y} - {max_date:%m/%Y}"
+
+                if self.translations.language == 'he':
+                    preview_text = f"📊 {count} עסקאות{date_range} | 💰 ₪{total:,.2f}"
                 else:
-                    date_range = "תאריכים לא תקינים" if self.translations.language == 'he' else "Invalid dates"
-            else:
-                date_range = "אין תאריכים" if self.translations.language == 'he' else "No dates"
-            
-            # Format preview text
-            if self.translations.language == 'he':
-                preview_text = f"📊 {count} עסקאות | 📅 {date_range} | 💰 ₪{total:,.2f}"
-            else:
-                preview_text = f"📊 {count} transactions | 📅 {date_range} | 💰 ₪{total:,.2f}"
-            
+                    preview_text = f"📊 {count} transactions{date_range} | 💰 ₪{total:,.2f}"
+            except Exception:
+                count = len(df)
+                if self.translations.language == 'he':
+                    preview_text = f"📊 {count} שורות"
+                else:
+                    preview_text = f"📊 {count} rows"
+
             self.file_preview_label.setText(preview_text)
             self.file_preview_label.setStyleSheet("color: #0066cc; padding: 3px;")
-            
+
         except Exception as e:
-            # Show error message
-            error_text = f"⚠️ {self.translations.get('error_occurred', error=str(e)[:50])}"
+            error_msg = str(e).split('\n')[0][:60]
+            error_text = f"⚠️ {self.translations.get('error_occurred', error=error_msg)}"
             self.file_preview_label.setText(error_text)
             self.file_preview_label.setStyleSheet("color: #cc0000; padding: 3px;")
 
@@ -2008,7 +2094,7 @@ class BudgetTrackerGUI(QMainWindow):
         """
         Refresh the transaction files list.
 
-        Scans the transactions directory for Excel files and updates the file list
+        Scans the transactions directory for supported transaction files and updates the file list
         widget. Displays file count and total size information.
         """
         self.file_list.clear()
@@ -2017,7 +2103,10 @@ class BudgetTrackerGUI(QMainWindow):
             ensure_dirs([TRANSACTIONS_DIR])
             return
 
-        files = list(TRANSACTIONS_DIR.glob('*.xls*'))
+        files = [
+            file_path for file_path in TRANSACTIONS_DIR.glob('*')
+            if file_path.is_file() and file_path.suffix.lower() in SUPPORTED_EXTENSIONS
+        ]
         for file_path in files:
             self.file_list.addItem(file_path.name)
 
@@ -2081,7 +2170,7 @@ class BudgetTrackerGUI(QMainWindow):
         """
         Refresh the archive files list.
 
-        Scans the archive directory for Excel files and updates the archive list widget.
+        Scans the archive directory for supported transaction files and updates the archive list widget.
         Displays archive file count.
         """
         self.archive_list.clear()
@@ -2090,7 +2179,10 @@ class BudgetTrackerGUI(QMainWindow):
         if not archive_path.exists():
             return
 
-        files = list(archive_path.glob('*.xls*'))
+        files = [
+            file_path for file_path in archive_path.glob('*')
+            if file_path.is_file() and file_path.suffix.lower() in SUPPORTED_EXTENSIONS
+        ]
         for file_path in files:
             self.archive_list.addItem(file_path.name)
 
@@ -2113,9 +2205,9 @@ class BudgetTrackerGUI(QMainWindow):
 
     def import_files(self):
         """
-        Import Excel files via file dialog with duplicate detection.
+        Import transaction files via file dialog with duplicate detection.
 
-        Opens a file selection dialog allowing user to choose one or more Excel files.
+        Opens a file selection dialog allowing user to choose one or more supported transaction files.
         Copies selected files to the transactions directory and refreshes the file list.
         Shows success message with count of imported files.
         Validates files before importing and provides user-friendly error messages.
@@ -2125,7 +2217,7 @@ class BudgetTrackerGUI(QMainWindow):
             self,
             self.translations.get('select_files'),
             "",
-            "Excel Files (*.xlsx *.xls)"
+            "Transaction Files (*.xlsx *.xls *.pdf)"
         )
 
         if not files:
@@ -2158,7 +2250,7 @@ class BudgetTrackerGUI(QMainWindow):
 
                 # Check if source file is locked
                 if is_file_locked(src):
-                    errors.append(f"{src.name}: File is locked (may be open in Excel)")
+                    errors.append(f"{src.name}: File is locked (may be open in another application)")
                     continue
 
                 dst = TRANSACTIONS_DIR / src.name
@@ -2253,10 +2345,55 @@ class BudgetTrackerGUI(QMainWindow):
         """
         Process transaction files from the transactions directory.
 
+        Checks for already-processed files (by content hash) and warns the user.
         Starts a background thread to load, normalize, categorize, and preview
         transactions. Disables the process button and shows progress bar during processing.
         Switches to Logs tab to show progress messages.
         """
+        # Hash files once for both duplicate check and post-processing recording
+        from src.file_manager import _compute_file_hash, _load_processed_hashes
+        transaction_files = [
+            f for f in Path(TRANSACTIONS_DIR).glob('*')
+            if f.suffix.lower() in SUPPORTED_EXTENSIONS and f.is_file()
+        ]
+
+        file_hashes = {}
+        for fp in transaction_files:
+            h = _compute_file_hash(fp)
+            if h:
+                file_hashes[fp] = h
+
+        # Check for already-processed files
+        if file_hashes:
+            processed_registry = _load_processed_hashes()
+            already = [
+                (fp, processed_registry[h].get('filename', '?'), processed_registry[h].get('date', '?'))
+                for fp, h in file_hashes.items()
+                if h in processed_registry
+            ]
+            if already:
+                file_lines = "\n".join(
+                    f"  - {fp.name} (processed: {date})"
+                    for fp, _orig, date in already
+                )
+                reply = QMessageBox.question(
+                    self,
+                    self.translations.get('already_processed_title'),
+                    self.translations.get('already_processed_msg', files=file_lines),
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No
+                )
+                if reply == QMessageBox.StandardButton.No:
+                    return
+
+        # Store hashes and file list for saving/archiving after successful processing
+        now = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+        self._pending_hashes = {
+            h: {'filename': fp.name, 'date': now}
+            for fp, h in file_hashes.items()
+        }
+        self._pending_files = list(file_hashes.keys())
+
         # Disable button during processing
         self.process_btn.setEnabled(False)
         self.progress_bar.setVisible(True)
@@ -2356,33 +2493,39 @@ class BudgetTrackerGUI(QMainWindow):
         self.progress_bar.setVisible(False)
 
         if success:
-            # Update preview table
+            # Store data and update year selector
+            self._full_dashboard_df = summary_df
+
+            available_years = sorted(summary_df['year'].unique())
+            self.year_combo.blockSignals(True)
+            self.year_combo.clear()
+            self.year_combo.addItem(self.translations.get('all_years'), 'all')
+            for y in available_years:
+                self.year_combo.addItem(str(int(y)), int(y))
+            self.year_combo.setCurrentIndex(0)
+            self.year_combo.blockSignals(False)
+
+            # Update displays
             self.update_preview_table(summary_df)
 
-            # Update chart
             try:
                 self.chart_widget.update_chart(summary_df)
-
-                # Update chart tab title
                 years = sorted(summary_df['year'].unique())
-                year_str = ", ".join(map(str, years))
+                year_str = ", ".join(map(str, [int(y) for y in years]))
                 self.preview_tabs.setTabText(self.preview_tabs.indexOf(self.chart_widget),
                                              f"{self.translations.get('chart_tab')} ({year_str})")
-
                 self.log_viewer.add_log('INFO', 'Chart updated successfully')
             except Exception as e:
                 self.log_viewer.add_log('WARNING', f'Failed to update chart: {str(e)}')
 
-            # Update quick stats
             try:
                 self.quick_stats.update_stats(summary_df)
             except Exception as e:
                 self.log_viewer.add_log('WARNING', f'Failed to update quick stats: {str(e)}')
-            except Exception as e:
-                self.log_viewer.add_log('WARNING', f'Failed to update chart: {str(e)}')
 
             # Write to dashboard
             self.log_viewer.add_log('INFO', 'Writing to dashboard...')
+            dashboard_ok = False
             try:
                 # Check if dashboard is locked before writing
                 if is_file_locked(DASHBOARD_FILE_PATH):
@@ -2395,11 +2538,15 @@ class BudgetTrackerGUI(QMainWindow):
                     self.log_viewer.add_log('WARNING', 'Skipped dashboard write - file is locked')
                 else:
                     writer = DashboardWriter(DASHBOARD_FILE_PATH)
-                    writer.update(summary_df, conflict_resolver=self.resolve_conflict)
+                    writer.update(
+                        summary_df,
+                        conflict_resolver=self.resolve_conflict,
+                    )
                     self.log_viewer.add_log('INFO', 'Dashboard updated successfully')
-                    
-                    # Update dashboard info label after write
-                    self.update_dashboard_info_label()
+                    dashboard_ok = True
+
+                    # Reload full dashboard so UI reflects the complete picture
+                    self.load_dashboard_data()
             except (PermissionError, IOError, OSError) as e:
                 error_msg = get_user_friendly_error(e)
                 self.log_viewer.add_log('ERROR', f'Failed to write dashboard: {str(e)}')
@@ -2417,16 +2564,37 @@ class BudgetTrackerGUI(QMainWindow):
                     f"Error updating dashboard:\n\n{error_msg}"
                 )
 
+            # Only record hashes and archive files when the dashboard was written successfully
+            if dashboard_ok:
+                if hasattr(self, '_pending_hashes') and self._pending_hashes:
+                    from src.file_manager import _load_processed_hashes, _save_processed_hashes
+                    hashes = _load_processed_hashes()
+                    hashes.update(self._pending_hashes)
+                    _save_processed_hashes(hashes)
+                    self.log_viewer.add_log('INFO', f'Recorded {len(self._pending_hashes)} processed file hash(es)')
+                    self._pending_hashes = {}
+
+                if hasattr(self, '_pending_files') and self._pending_files:
+                    from src.file_manager import archive_files
+                    for fp in self._pending_files:
+                        if fp.exists():
+                            archive_files(fp.name)
+                    self.log_viewer.add_log('INFO', f'Archived {len(self._pending_files)} file(s) to backup')
+                    self._pending_files = []
+
             # Refresh archive
             self.refresh_archive()
             self.refresh_files()
 
-            self.statusBar().showMessage(self.translations.get('processing_complete'))
-            QMessageBox.information(
-                self,
-                self.translations.get('success_title'),
-                self.translations.get('processing_complete')
-            )
+            if dashboard_ok:
+                self.statusBar().showMessage(self.translations.get('processing_complete'))
+                QMessageBox.information(
+                    self,
+                    self.translations.get('success_title'),
+                    self.translations.get('processing_complete')
+                )
+            else:
+                self.statusBar().showMessage(self.translations.get('warning_title'))
 
     def processing_error(self, error_msg: str):
         """
@@ -2668,8 +2836,9 @@ class BudgetTrackerGUI(QMainWindow):
         if reply == QMessageBox.StandardButton.Yes:
             archive_path = ARCHIVE_DIR
             if archive_path.exists():
-                for file_path in archive_path.glob('*.xls*'):
-                    file_path.unlink()
+                for file_path in archive_path.glob('*'):
+                    if file_path.is_file() and file_path.suffix.lower() in SUPPORTED_EXTENSIONS:
+                        file_path.unlink()
 
             self.refresh_archive()
             QMessageBox.information(
@@ -2724,6 +2893,7 @@ class BudgetTrackerGUI(QMainWindow):
             try:
                 logging.getLogger().removeHandler(self._log_viewer_handler)
                 self._log_viewer_handler.close()
+                self._log_viewer_handler = None
             except Exception:
                 pass  # Ignore errors during cleanup
         
@@ -2751,7 +2921,7 @@ def main():
 
         import traceback
         error_msg = ''.join(traceback.format_exception(exctype, value, tb))
-        print(f"Unhandled exception (ID: {error_id}):\\n{error_msg}")
+        print(f"Unhandled exception (ID: {error_id}):\n{error_msg}")
 
         QMessageBox.critical(None, "Fatal Error", user_msg)
         sys.exit(1)

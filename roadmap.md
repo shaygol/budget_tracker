@@ -8,6 +8,8 @@
 - [x] **File Preview**: Show transaction count, date range, and total when selecting file
 - [x] **Interactive Chart Filtering**: Click category to show subcategory breakdown with RTL support
 - [x] **Robust File Parsing**: Flexible header detection (handles quote variations, extra spaces, simplified names)
+- [x] **PDF Transaction Import**: Import text-based credit card statement PDFs through the same GUI flow as Excel
+- [x] **PDF Statement Parsing Hardening**: Added layout-aware parsing, merchant cleanup, foreign-currency support, and focused parser tests
 - [x] **Pre-loaded Common Mappings**: Default merchant-to-category mappings for 211 common Israeli merchants
 
 ---
@@ -29,6 +31,7 @@ _(Currently none)_
 - [ ] **Budget Goals**: Set monthly limits per category and track progress.
 - [ ] **History View**: Tab to view a log of past imports and archived files.
 - [ ] **Advanced Charts**: Interactive pie charts and trend lines.
+- [ ] **Dashboard Excel Auto-Charts**: Re-introduce reliable auto-generation of yearly sheet charts from template/category data.
 - [x] **Deployment**: Bundle application into a single `.exe` file using PyInstaller
 - [ ] **Maintenance**: Increase GUI test coverage and add docstrings.
 - [x] **icon**: Add icon to application
@@ -44,7 +47,7 @@ _(Currently none)_
   - [ ] Column position hints (amount typically in rightmost columns)
 - [ ] **File Format Support**
   - [ ] CSV import support
-  - [ ] PDF bank statement parsing
+  - [x] PDF bank statement parsing
   - [ ] Direct bank API integration
 
 ---

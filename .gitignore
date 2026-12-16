@@ -1,7 +1,8 @@
 **/__pycache__/**
 /.~lock.**
 /UserFiles/**
-/output/**
+/appdata/**
 /deployment/**
+*.log
 *venv/
 

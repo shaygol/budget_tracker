@@ -22,7 +22,7 @@ class Translations:
         'refresh_all': 'רענן דשבורד',
         'files_count': 'קבצים: {count}',
         'total_size': 'גודל כולל: {size}',
-        'drag_drop_hint': 'גרור קבצי Excel לכאן',
+        'drag_drop_hint': 'גרור קבצי Excel או PDF לכאן',
 
         # Process section
         'process_transactions': 'עבד עסקאות',
@@ -52,6 +52,9 @@ class Translations:
         'avg_monthly': 'ממוצע חודשי',
         'top_category_label': 'קטגוריה מובילה',
         'not_available': 'לא זמין',
+
+        'all_years': 'כל השנים',
+        'select_year': 'בחר שנה:',
 
         # Archive section
         'archive': 'ארכיון',
@@ -97,9 +100,12 @@ class Translations:
         'select_file_to_delete': 'אנא בחר קובץ למחיקה',
         'open_archive': '📦 פתח ארכיון',
         
+        'already_processed_title': 'קבצים שכבר עובדו',
+        'already_processed_msg': 'הקבצים הבאים כבר עובדו בעבר:\n\n{files}\n\nהאם להמשיך בעיבוד בכל זאת?',
+
         # Messages
         'no_files': 'לא נמצאו קבצי עסקאות',
-        'select_files': 'בחר קבצי Excel',
+        'select_files': 'בחר קבצי Excel או PDF',
         'file_imported': 'קובץ יובא בהצלחה',
         'files_imported': '{count} קבצים יובאו בהצלחה',
         'dashboard_opened': 'הדשבורד נפתח באקסל',
@@ -147,7 +153,7 @@ class Translations:
         'refresh_all': 'Refresh Dashboard',
         'files_count': 'Files: {count}',
         'total_size': 'Total Size: {size}',
-        'drag_drop_hint': 'Drag Excel files here',
+        'drag_drop_hint': 'Drag Excel or PDF files here',
 
         # Process section
         'process_transactions': 'Process Transactions',
@@ -178,6 +184,9 @@ class Translations:
         'top_category_label': 'Top Category',
         'vs_average': 'vs Avg',
         'not_available': 'N/A',
+
+        'all_years': 'All Years',
+        'select_year': 'Select Year:',
 
         # Archive section
         'archive': 'Archive',
@@ -234,9 +243,12 @@ class Translations:
         'select_file_to_delete': 'Please select a file to delete',
         'open_archive': '📦 Open Archive',
         
+        'already_processed_title': 'Already Processed Files',
+        'already_processed_msg': 'The following files have already been processed:\n\n{files}\n\nDo you want to process them again?',
+
         # Messages
         'no_files': 'No transaction files found',
-        'select_files': 'Select Excel Files',
+        'select_files': 'Select Excel or PDF Files',
         'file_imported': 'File imported successfully',
         'files_imported': '{count} files imported successfully',
         'dashboard_opened': 'Dashboard opened in Excel',

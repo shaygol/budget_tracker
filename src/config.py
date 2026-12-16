@@ -4,30 +4,33 @@ import sys
 
 # Base directory is the parent of the 'src' directory (root of repo)
 if getattr(sys, 'frozen', False):
-    # If running as compiled exe, use the executable's directory
     BASE_DIR = Path(sys.executable).parent.resolve()
 else:
-    # If running as script, use the standard path
     BASE_DIR = Path(__file__).parent.parent.resolve()
+
+# App version (read from VERSION file, fallback to 'dev')
+_version_file = BASE_DIR / 'VERSION'
+APP_VERSION = _version_file.read_text(encoding='utf-8').strip() if _version_file.exists() else 'dev'
 
 # User Files Directory
 USER_FILES_DIR = BASE_DIR / 'UserFiles'
 
 # Subdirectories
-OUTPUT_DIR = BASE_DIR / 'output'
+APPDATA_DIR = BASE_DIR / 'appdata'
 BACKUPS_ROOT = USER_FILES_DIR / 'backups'
-TRANSACTIONS_DIR = BACKUPS_ROOT
-ARCHIVE_DIR = BACKUPS_ROOT / 'archive'
-DASHBOARD_BACKUP_DIR = BACKUPS_ROOT / 'dashboard'
+TRANSACTIONS_DIR = APPDATA_DIR / 'pending'
+ARCHIVE_DIR = BACKUPS_ROOT / 'transactions'
+DASHBOARD_BACKUP_DIR = BACKUPS_ROOT / 'dashboards'
 
 # Files
 CATEGORIES_FILE_PATH = USER_FILES_DIR / 'categories.json'
 DASHBOARD_FILE_PATH = USER_FILES_DIR / 'dashboard.xlsx'
+PROCESSED_HASHES_PATH = APPDATA_DIR / 'processed_hashes.json'
 
 LOG_FILE_NAME = 'budget.log'
 TEMPLATE_SHEET_NAME = "Template"
 
-SUPPORTED_EXTENSIONS = ['.xlsx', '.xls']
+SUPPORTED_EXTENSIONS = ['.xlsx', '.xls', '.pdf']
 
 # Default log level
 LOG_SEVERITY = logging.DEBUG
@@ -53,6 +56,17 @@ def get_log_level() -> int:
         Logging level constant (e.g., logging.DEBUG)
     """
     return LOG_SEVERITY
+
+
+def set_log_level(level_name: str) -> None:
+    """
+    Set the log level from a string name.
+
+    Args:
+        level_name: Log level name (e.g., 'DEBUG', 'INFO')
+    """
+    global LOG_SEVERITY
+    LOG_SEVERITY = LOG_LEVEL_MAP.get(level_name, logging.DEBUG)
 
 
 def get_log_level_name() -> str:
@@ -81,9 +95,8 @@ FILE_HEADER_KEYWORDS = {
 }
 
 # Security and Validation Constants
-MAX_FILE_SIZE_MB = 50  # Maximum file size for Excel files
+MAX_FILE_SIZE_MB = 50  # Maximum file size for supported transaction files
 MAX_CATEGORIES = 10000  # Maximum number of categories to prevent unbounded growth
 MAX_MERCHANT_NAME_LENGTH = 200  # Maximum length for merchant names
-ALLOWED_FILE_EXTENSIONS = ['.xlsx', '.xls']
 BACKUP_SUFFIX = '.backup'
 PROCESSING_TIMEOUT_SECONDS = 300  # 5 minutes max processing time
