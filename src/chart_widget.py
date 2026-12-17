@@ -13,9 +13,10 @@ from bidi import get_display
 from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
 from matplotlib.lines import Line2D
-from PyQt5.QtCore import Qt
+from PyQt5.QtCore import QSize, Qt
 from PyQt5.QtWidgets import (
-    QComboBox, QFileDialog, QHBoxLayout, QMessageBox, QPushButton, QVBoxLayout, QWidget
+    QComboBox, QFileDialog, QHBoxLayout, QMessageBox, QPushButton, QStackedWidget, QVBoxLayout,
+    QWidget
 )
 
 from src.translations import Translations
@@ -39,7 +40,7 @@ _CLICK_REACH = 8  # Pixels around a data point of a trend line
 _EXPORT_SIZE = (11, 6.5)  # Inches
 # Below this canvas height the title and axis name leave the plot no room, so they are dropped
 _COMPACT_HEIGHT = 250
-_FLAT_MONTHS_WIDTH = 700  # From this width the month names fit without rotation
+FLAT_MONTHS_WIDTH = 700  # From this width the month names fit without rotation
 _FLAT_NAME_WIDTH = 140  # Width a subcategory name needs to stay horizontal
 _SIDE_LEGEND_WIDTH = 900  # From this width a low chart puts its legend beside the plot
 
@@ -86,8 +87,24 @@ def shorten(name) -> str:
     return cut + '…' + (_RLM if _HEBREW.match(cut[-1]) else '')
 
 
+class _ViewStack(QStackedWidget):
+    """
+    A stack whose size hint does not follow the size of the canvas.
+
+    The canvas reports its current size as its hint, so every switch of view made the window
+    layout ask again and take height from the chart.
+    """
+
+    def __init__(self, hint: QSize):
+        super().__init__()
+        self._hint = hint
+
+    def sizeHint(self) -> QSize:
+        return self._hint
+
+
 class ChartWidget(QWidget):
-    """Widget for displaying matplotlib charts with several chart types."""
+    """Widget for displaying the summary as one of several charts or as a table."""
 
     def __init__(self, translations: Translations, parent=None):
         """
@@ -108,6 +125,8 @@ class ChartWidget(QWidget):
         self.click_map = []  # (artist, category) pairs that open a category
         self._compact = False  # Whether the current drawing is the low-canvas one
         self._exporting = False
+        self.table = None  # The summary table, set by set_table()
+        self._chart_kind = 'bar'  # The chart to show when a table row is opened
 
         layout = QVBoxLayout()
         button_layout = QHBoxLayout()
@@ -126,19 +145,25 @@ class ChartWidget(QWidget):
         for month in range(1, 13):
             self.month_combo.addItem(translations.get(f'month_{month}'), month)
         self.month_combo.setVisible(False)
-        self.month_combo.currentIndexChanged.connect(self._on_controls_changed)
+        self.month_combo.currentIndexChanged.connect(self._on_month_changed)
         button_layout.addWidget(self.month_combo)
 
-        self.show_all_btn = QPushButton(translations.get('back'))
+        self.show_all_btn = QPushButton()
+        self._set_opened_from_table(False)
         self.show_all_btn.setVisible(False)
+        self.show_all_btn.setAutoDefault(True)  # So that Enter presses it, not only Space
         self.show_all_btn.clicked.connect(self.on_show_all_clicked)
         button_layout.addWidget(self.show_all_btn)
 
         button_layout.addStretch()
 
-        export_btn = QPushButton(translations.get('export_chart'))
-        export_btn.clicked.connect(self.export_chart)
-        button_layout.addWidget(export_btn)
+        self.export_btn = QPushButton(translations.get('export_chart'))
+        self.export_btn.clicked.connect(self.export_chart)
+        # It is hidden in the table view, and the toolbar must keep its height there
+        policy = self.export_btn.sizePolicy()
+        policy.setRetainSizeWhenHidden(True)
+        self.export_btn.setSizePolicy(policy)
+        button_layout.addWidget(self.export_btn)
 
         layout.addLayout(button_layout)
 
@@ -148,8 +173,35 @@ class ChartWidget(QWidget):
         self.canvas.mpl_connect('button_press_event', self._on_canvas_click)
         self.canvas.mpl_connect('motion_notify_event', self._on_canvas_hover)
         self.canvas.mpl_connect('resize_event', self._on_canvas_resize)
-        layout.addWidget(self.canvas)
+        self.stack = _ViewStack(self.canvas.sizeHint())
+        self.stack.addWidget(self.canvas)
+        layout.addWidget(self.stack)
         self.setLayout(layout)
+
+    # --- Table ---
+
+    def set_table(self, table: QWidget):
+        """Offer a table as one more way to view the summary."""
+        self.table = table
+        self.stack.addWidget(table)
+        self.chart_type_combo.addItem(self.translations.get('chart_type_table'), 'table')
+
+    def _set_opened_from_table(self, opened: bool):
+        """Remember whether "Back" returns to the table, and say so on the button."""
+        self._opened_from_table = opened
+        self.show_all_btn.setText(self.translations.get('back_to_table' if opened else 'back'))
+
+    def leave_table(self):
+        """Switch from the table to the last chart, to show what was picked in it."""
+        self._set_opened_from_table(False)
+        if self.chart_type_combo.currentData() != 'table':
+            return
+        self._select_kind(self._chart_kind)
+        self._set_opened_from_table(True)
+        self.show_all_btn.setFocus()  # The focused table is now hidden
+
+    def _select_kind(self, kind: str):
+        self.chart_type_combo.setCurrentIndex(self.chart_type_combo.findData(kind))
 
     # --- Data ---
 
@@ -175,6 +227,8 @@ class ChartWidget(QWidget):
         self.full_summary_df = full_summary_df if full_summary_df is not None else summary_df
         self.on_show_all_callback = show_all_callback
         self.current_category_filter = category_filter or None
+        if self.current_category_filter is None:
+            self._set_opened_from_table(False)  # There is no category left to go back from
         self._redraw()
 
     def update_chart_by_subcategory(self, summary_df: pd.DataFrame, category: str,
@@ -187,7 +241,21 @@ class ChartWidget(QWidget):
     # --- Drawing ---
 
     def _on_controls_changed(self):
-        self.month_combo.setVisible(self.chart_type_combo.currentData() == 'pie')
+        kind = self.chart_type_combo.currentData()
+        if kind != 'table':
+            self._chart_kind = kind
+        self._set_opened_from_table(False)
+        self.month_combo.setVisible(kind == 'pie')
+        self.export_btn.setVisible(kind != 'table')
+        if kind == 'table':
+            self.stack.setCurrentWidget(self.table)
+        else:
+            self.stack.setCurrentWidget(self.canvas)
+        if self.summary_df is not None:
+            self._redraw()
+
+    def _on_month_changed(self):
+        # Unlike a change of view, this keeps the way back to the table
         if self.summary_df is not None:
             self._redraw()
 
@@ -198,14 +266,17 @@ class ChartWidget(QWidget):
         self.click_map = []
         self.canvas.unsetCursor()
         category = self.current_category_filter
-        self.show_all_btn.setVisible(category is not None)
+        kind = self.chart_type_combo.currentData()
+        # The table always lists every category, so it has nothing to go back from
+        self.show_all_btn.setVisible(category is not None and kind != 'table')
+        if kind == 'table':
+            return
 
         # An exception that escapes a Qt slot closes the application, so it stops here
         try:
             df = self.summary_df
             if category is not None:
                 df = df[df['category'] == category]
-            kind = self.chart_type_combo.currentData()
             if kind == 'compare':
                 self._draw_compare(category)
             elif df is None or df.empty:
@@ -262,7 +333,7 @@ class ChartWidget(QWidget):
         """Label the x axis with month names; January is on the reading-start side."""
         ax.set_xticks(range(12))
         width = self.figure.bbox.width / self.canvas.device_pixel_ratio
-        flat = self._compact and width >= _FLAT_MONTHS_WIDTH
+        flat = self._compact and width >= FLAT_MONTHS_WIDTH
         ax.set_xticklabels([self._text(self.translations.get(f'month_{m}')) for m in range(1, 13)],
                            rotation=0 if flat else 45, fontsize=8 if self._compact else None)
         if self.translations.is_rtl():
@@ -286,9 +357,8 @@ class ChartWidget(QWidget):
                             ha='center', va='bottom', fontsize=8, color='#333333')
         self._month_axis(ax)
         ax.set_ylabel(self._text(self.translations.get('amount')))
-        if self._compact:
-            ax.margins(y=0.3)  # Room for the amounts above the bars
-        else:
+        ax.margins(y=0.3 if self._compact else 0.2)  # Room for the amounts above the bars
+        if not self._compact:
             ax.set_xlabel(self._text(self.translations.get('month')))
         self._overview_title(ax, self.translations.get('year_overview'))
 
@@ -321,9 +391,9 @@ class ChartWidget(QWidget):
             flat = self._compact and width >= _FLAT_NAME_WIDTH * len(names)
             ax.set_xticklabels(names, rotation=0 if flat else 45, ha='center' if flat else 'right',
                                fontsize=size if self._compact else None)
+            ax.margins(y=0.3 if self._compact else 0.2)  # Room for the amounts above the bars
             if self._compact:
                 ax.set_yticks([])
-                ax.margins(y=0.3)
             else:
                 ax.set_ylabel(amount)
             for column, value in enumerate(values):
@@ -487,11 +557,16 @@ class ChartWidget(QWidget):
             self.canvas.setCursor(Qt.PointingHandCursor)
 
     def on_show_all_clicked(self):
-        """Return from a category to all categories."""
+        """Return from a category to all categories, or to the table it was opened from."""
+        back_to_table = self._opened_from_table
+        self._set_opened_from_table(False)
         if self.on_show_all_callback:
             self.on_show_all_callback()
         elif self.full_summary_df is not None:
             self.update_chart(self.full_summary_df)
+        if back_to_table:
+            self._select_kind('table')
+            self.table.setFocus()
 
     def export_chart(self):
         """Save the current chart as a PNG or PDF file."""

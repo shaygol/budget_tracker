@@ -8,7 +8,7 @@ import os
 import shutil
 import hashlib
 from pathlib import Path
-from datetime import datetime
+from datetime import date, datetime
 from typing import List, Optional, Callable, Tuple
 import pandas as pd
 import logging
@@ -45,7 +45,8 @@ from src.dashboard_writer import DashboardWriter  # noqa: E402
 from src.dashboard_reader import read_dashboard_records  # noqa: E402
 from src.config import get_log_level  # noqa: E402
 from src.translations import Translations  # noqa: E402
-from src.chart_widget import ChartWidget  # noqa: E402
+from src.chart_widget import FLAT_MONTHS_WIDTH, ChartWidget  # noqa: E402
+from src.stats import year_over_year  # noqa: E402
 from src.file_utils import is_file_locked, validate_dashboard_integrity, get_user_friendly_error, check_file_permissions  # noqa: E402
 
 
@@ -781,17 +782,26 @@ class QuickStatsWidget(QWidget):
         layout = QHBoxLayout()
         layout.setSpacing(10)
 
-        # Create 3 stat cards and store value label references
+        # Create the stat cards and store value label references
         self.total_card, self.total_value = self.create_stat_card(self.translations.get('total_spending', 'Total Spending'), "₪0.00")
         self.avg_card, self.avg_value = self.create_stat_card(self.translations.get('avg_monthly', 'Avg Monthly'), "₪0.00")
         self.top_category_card, self.top_category_value = self.create_stat_card(self.translations.get('top_category_label', 'Top Category'), "-")
 
+        self.change_card, self.change_value = self.create_stat_card(self.translations.get('change_vs_previous'), "-")
+        self.change_value.setToolTip(self.translations.get('change_no_months'))
+        if self.translations.is_rtl():
+            # Its text starts left to right, which would otherwise pull it to the left side of the card
+            self.change_value.setAlignment(Qt.AlignRight | Qt.AlignAbsolute | Qt.AlignVCenter)
+
         layout.addWidget(self.total_card)
         layout.addWidget(self.avg_card)
         layout.addWidget(self.top_category_card)
+        layout.addWidget(self.change_card)
 
         layout.addStretch()
         self.setLayout(layout)
+        # The space above the cards belongs to the window layout, before the year selector
+        layout.setContentsMargins(0, 0, 0, -1)  # -1 keeps the style's own margin
 
     def create_stat_card(self, label: str, value: str) -> tuple:
         """Create a stat card widget and return (card, value_label)."""
@@ -816,21 +826,30 @@ class QuickStatsWidget(QWidget):
         value_widget = QLabel(value)
         value_widget.setFont(QFont('Arial', 14, QFont.Weight.Bold))
         card_layout.addWidget(value_widget)
+        card_layout.addStretch()  # Keeps the titles of all cards in one line, whatever the value's height
 
         card.setLayout(card_layout)
+        card.title_label = label_widget
         return (card, value_widget)
 
-    def update_stats(self, summary_df: pd.DataFrame):
+    def update_stats(self, summary_df: pd.DataFrame, history_df: Optional[pd.DataFrame] = None,
+                     today: Optional[date] = None):
         """
         Update statistics from summary DataFrame.
 
         Args:
             summary_df: DataFrame with columns: year, month, category, subcat, monthly_amount
+            history_df: Records of every year, given when one year is selected, to compare it
+                with the year before
+            today: The date that decides which months are over; defaults to today
         """
+        self._update_change(summary_df, history_df, today or date.today())
+
         if summary_df.empty:
             self.total_value.setText("₪0.00")
             self.avg_value.setText("₪0.00")
             self.top_category_value.setText("-")
+            self.top_category_value.setToolTip("")
             return
 
         # Total spending
@@ -848,8 +867,40 @@ class QuickStatsWidget(QWidget):
             top_category = category_totals.idxmax()
             top_amount = category_totals.max()
             self.top_category_value.setText(f"{top_category}\n₪{top_amount:,.2f}")
+            self.top_category_value.setToolTip(str(top_category))  # The card may be too narrow for it
         else:
             self.top_category_value.setText("-")
+            self.top_category_value.setToolTip("")
+
+    def _update_change(self, summary_df: pd.DataFrame, history_df: Optional[pd.DataFrame], today: date):
+        """Fill the card that compares one year with the year before."""
+        title = self.translations.get('change_vs_previous')
+        text = "-"
+        years = [] if summary_df.empty else summary_df['year'].unique()
+        if len(years) == 1 and history_df is not None:  # No history means "All years"
+            year = int(years[0])
+            title = self.translations.get('change_vs_year', year=year - 1)
+            change = year_over_year(history_df, year, today)
+            if change is not None:
+                # The arrow and the sign carry the direction, not a color
+                if round(change.difference) > 0:
+                    arrow, sign = "▲ ", "+"
+                elif round(change.difference) < 0:
+                    arrow, sign = "▼ ", "-"
+                else:
+                    arrow, sign = "", ""
+                lines = [f"{arrow}{sign}₪{abs(change.difference):,.0f}"]
+                if change.percent is not None:
+                    lines.append(f"{sign}{abs(change.percent):,.1f}%")
+                # Isolated left to right, or a right-to-left card moves the sign to the far end
+                text = "\n".join(f"\u2066{line}\u2069" for line in lines)
+        self.change_card.title_label.setText(title)
+        self.change_value.setText(text)
+        reason = ""  # A value needs no explanation
+        if text == "-":
+            all_years = history_df is None and not summary_df.empty
+            reason = self.translations.get('change_pick_year' if all_years else 'change_no_months')
+        self.change_value.setToolTip(reason)
 
 
 class FileListWidget(QListWidget):
@@ -1168,6 +1219,10 @@ class BudgetTrackerGUI(QMainWindow):
         # Clear table selection
         if hasattr(self, 'preview_table'):
             self.preview_table.clearSelection()
+            # With a category on the chart, Esc does what "Back" does
+            if self.chart_widget.current_category_filter is not None:
+                self.chart_widget.on_show_all_clicked()
+                return
             if hasattr(self, 'current_category_filter'):
                 self.current_category_filter = None
                 if hasattr(self, 'last_summary_df'):
@@ -1208,7 +1263,7 @@ class BudgetTrackerGUI(QMainWindow):
         Initialize and set up the user interface.
 
         Creates all UI components including file management section, preview tabs
-        (chart, table, logs, archive), action buttons, and status bar. Sets RTL
+        (chart and table, logs, archive), action buttons, and status bar. Sets RTL
         layout for Hebrew language. Loads dashboard data and performs startup validation.
         """
         self.setWindowTitle(f"{self.translations.get('app_title')} v{APP_VERSION}")
@@ -1306,11 +1361,8 @@ class BudgetTrackerGUI(QMainWindow):
         self.progress_bar.setVisible(False)
         main_layout.addWidget(self.progress_bar)
 
-        # Quick stats widget
-        self.quick_stats = QuickStatsWidget(self.translations)
-        main_layout.addWidget(self.quick_stats)
-
-        # Year selector
+        # Year selector, above everything it filters and closer to it than to the button above
+        main_layout.addSpacing(8)
         year_selector_layout = QHBoxLayout()
         year_selector_label = QLabel(self.translations.get('select_year'))
         year_selector_label.setFont(QFont('Arial', 10))
@@ -1324,6 +1376,10 @@ class BudgetTrackerGUI(QMainWindow):
         year_selector_layout.addStretch()
         main_layout.addLayout(year_selector_layout)
 
+        # Quick stats widget
+        self.quick_stats = QuickStatsWidget(self.translations)
+        main_layout.addWidget(self.quick_stats)
+
         self._full_dashboard_df = None
 
         # Preview tabs
@@ -1332,23 +1388,17 @@ class BudgetTrackerGUI(QMainWindow):
         # Chart tab
         self.chart_widget = ChartWidget(self.translations)
         self.chart_widget.on_category_chosen = self.show_category
+        # Any narrower, the month names of a low bar chart turn and leave it no height
+        self.chart_widget.canvas.setMinimumWidth(FLAT_MONTHS_WIDTH)
         self.preview_tabs.addTab(self.chart_widget, self.translations.get('chart_tab'))
 
-        # Table tab with back button
-        self.table_tab_widget = QWidget()
-        table_layout = QVBoxLayout()
-        table_layout.setContentsMargins(0, 0, 0, 0)
-
-        table_back_btn = QPushButton(self.translations.get('back'))
-        table_back_btn.setFixedWidth(120)
-        table_back_btn.clicked.connect(lambda: self.show_all_categories(switch_tab=False, clear_selection=True))
-        table_layout.addWidget(table_back_btn, alignment=Qt.AlignmentFlag.AlignLeft)
-
+        # Summary table, one of the views of the chart tab
         self.preview_table = QTableWidget()
+        self.preview_table.setAccessibleName(self.translations.get('chart_type_table'))
         # Table is read-only; selection drives the chart
         self.preview_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.preview_table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
-        table_layout.addWidget(self.preview_table)
+        self.chart_widget.set_table(self.preview_table)
         # Enter does what a click on the current row does, only while the table has focus
         from PyQt5.QtWidgets import QShortcut
         from PyQt5.QtGui import QKeySequence
@@ -1356,9 +1406,6 @@ class BudgetTrackerGUI(QMainWindow):
             shortcut = QShortcut(QKeySequence(key), self.preview_table, context=Qt.ShortcutContext.WidgetShortcut)
             shortcut.activated.connect(
                 lambda: self._handle_category_selection(self.preview_table.currentRow()))
-
-        self.table_tab_widget.setLayout(table_layout)
-        self.preview_tabs.addTab(self.table_tab_widget, self.translations.get('table_tab'))
 
         # Logs tab
         self.log_viewer = LogViewerWidget(self.translations)
@@ -1384,7 +1431,7 @@ class BudgetTrackerGUI(QMainWindow):
 
         main_layout.addWidget(self.preview_tabs)
 
-        # Set Table tab as default
+        # Open on the chart tab
         self.preview_tabs.setCurrentIndex(0)
 
         # Action buttons
@@ -1623,22 +1670,22 @@ class BudgetTrackerGUI(QMainWindow):
         selected = self.year_combo.currentData()
         if selected == 'all' or selected is None:
             summary_df = self._full_dashboard_df
+            history_df = None  # "All years" is not compared, even when it holds only one
         else:
             summary_df = self._full_dashboard_df[self._full_dashboard_df['year'] == selected]
+            history_df = self._full_dashboard_df
 
         if summary_df.empty:
             return
 
         self.update_preview_table(summary_df)
         self.chart_widget.update_chart(summary_df)
-        self.quick_stats.update_stats(summary_df)
+        self.quick_stats.update_stats(summary_df, history_df)
 
         years = sorted(summary_df['year'].unique())
         year_str = ", ".join(map(str, [int(y) for y in years]))
         self.preview_tabs.setTabText(self.preview_tabs.indexOf(self.chart_widget),
                                      f"{self.translations.get('chart_tab')} ({year_str})")
-        self.preview_tabs.setTabText(self.preview_tabs.indexOf(self.table_tab_widget),
-                                     f"{self.translations.get('table_tab')} ({year_str})")
 
         self.log_viewer.add_log('INFO', f'Displaying data for: {year_str}')
 
@@ -2192,7 +2239,7 @@ class BudgetTrackerGUI(QMainWindow):
                 self.log_viewer.add_log('WARNING', f'Failed to update chart: {str(e)}')
 
             try:
-                self.quick_stats.update_stats(summary_df)
+                self.quick_stats.update_stats(summary_df)  # "All years" is selected here
             except Exception as e:
                 self.log_viewer.add_log('WARNING', f'Failed to update quick stats: {str(e)}')
 
@@ -2319,12 +2366,6 @@ class BudgetTrackerGUI(QMainWindow):
         if summary_df.empty:
             self.preview_table.setRowCount(0)
             return
-
-        # Update tab title with year
-        years = sorted(summary_df['year'].unique())
-        year_str = ", ".join(map(str, years))
-        self.preview_tabs.setTabText(self.preview_tabs.indexOf(self.table_tab_widget),
-                                     f"{self.translations.get('table_tab')} ({year_str})")
 
         # Group by Category and sum amounts
         category_summary = summary_df.groupby('category')['monthly_amount'].sum().reset_index()
@@ -2464,20 +2505,7 @@ class BudgetTrackerGUI(QMainWindow):
         if category is None:
             return
 
-        # Toggle filter: if same category clicked, show all; otherwise filter
-        if self.current_category_filter == category:
-            # Show all
-            self.current_category_filter = None
-            self.chart_widget.update_chart(
-                self.last_summary_df,
-                category_filter=None,
-                full_summary_df=self.last_summary_df,
-                show_all_callback=None
-            )
-            self.statusBar().showMessage(self.translations.get('showing_all_categories') or "Showing all categories")
-            self.preview_tabs.setCurrentWidget(self.chart_widget)
-        else:
-            self.show_category(category)
+        self.show_category(category)
 
     def show_category(self, category: str):
         """Break one category down into subcategories, from a click in the table or on the chart."""
@@ -2493,6 +2521,7 @@ class BudgetTrackerGUI(QMainWindow):
         self.statusBar().showMessage(
             self.translations.get('filtered_by_category', category=category) or f"Filtered by: {category}"
         )
+        self.chart_widget.leave_table()
         self.preview_tabs.setCurrentWidget(self.chart_widget)
 
     def show_all_categories(self, switch_tab: bool = False, clear_selection: bool = False):

@@ -4,15 +4,16 @@ Hebrew text order. Expected numbers are worked out by hand from the data in each
 """
 import struct
 import sys
+from datetime import date
 
 import numpy as np
 import pandas as pd
 import pytest
 from matplotlib.layout_engine import ConstrainedLayoutEngine
-from PyQt5.QtCore import QEvent, QPoint, Qt
+from PyQt5.QtCore import QEvent, QPoint, QRect, Qt
 from PyQt5.QtGui import QMouseEvent
 from PyQt5.QtTest import QTest
-from PyQt5.QtWidgets import QApplication
+from PyQt5.QtWidgets import QApplication, QTableWidget
 
 import gui_app
 from src import chart_widget, file_manager
@@ -639,7 +640,8 @@ def window(app, tmp_path, monkeypatch):
 
 
 def show_table(window):
-    window.preview_tabs.setCurrentWidget(window.table_tab_widget)
+    window.preview_tabs.setCurrentWidget(window.chart_widget)
+    select(window.chart_widget.chart_type_combo, 'table')
     window.preview_table.setFocus()
     QApplication.processEvents()
 
@@ -684,18 +686,48 @@ def test_click_on_the_chart_does_what_a_click_in_the_table_does(window):
 
 
 @pytest.mark.parametrize('key', [Qt.Key_Return, Qt.Key_Enter])
-def test_enter_on_a_table_row_opens_and_closes_the_category(window, key):
+def test_enter_on_a_table_row_opens_the_category_and_back_returns(window, key):
+    chart = window.chart_widget
     show_table(window)
     window.preview_table.setCurrentCell(1, 0)
 
     QTest.keyClick(window.preview_table, key)
 
     assert filters(window) == ('Food', 'Food')
-    assert window.preview_tabs.currentWidget() is window.chart_widget
+    assert window.preview_tabs.currentWidget() is chart
+    assert chart.chart_type_combo.currentData() == 'bar'
+    assert chart.show_all_btn.hasFocus()
+
+    chart.show_all_btn.click()
+    assert filters(window) == (None, None)
+    assert chart.chart_type_combo.currentData() == 'table'
+    assert window.preview_table.hasFocus()
+
+
+def test_the_same_row_opens_again_after_switching_back_to_the_table(window):
+    chart = window.chart_widget
+    select(chart.chart_type_combo, 'trend')
+    show_table(window)
+    window.preview_table.setCurrentCell(1, 0)
+    QTest.keyClick(window.preview_table, Qt.Key_Return)
 
     show_table(window)
-    QTest.keyClick(window.preview_table, key)
-    assert filters(window) == (None, None)
+    QTest.keyClick(window.preview_table, Qt.Key_Return)
+
+    assert filters(window) == ('Food', 'Food')
+    assert chart.chart_type_combo.currentData() == 'trend'  # The chart used before the table
+
+
+def test_back_after_changing_the_chart_stays_on_the_chart(window):
+    chart = window.chart_widget
+    show_table(window)
+    window.preview_table.setCurrentCell(1, 0)
+    QTest.keyClick(window.preview_table, Qt.Key_Return)
+
+    select(chart.chart_type_combo, 'pie')
+    chart.show_all_btn.click()
+
+    assert chart.chart_type_combo.currentData() == 'pie'
 
 
 def test_enter_elsewhere_or_on_the_total_row_does_nothing(window):
@@ -710,7 +742,7 @@ def test_enter_elsewhere_or_on_the_total_row_does_nothing(window):
     assert filters(window) == (None, None)
 
 
-def test_double_click_on_a_table_row_toggles_once(window):
+def test_double_click_on_a_table_row_opens_it_once(window):
     show_table(window)
     table = window.preview_table
     point = table.visualItemRect(table.item(1, 0)).center()
@@ -764,6 +796,288 @@ def test_export_from_a_low_window_has_the_full_chart(app, tmp_path, monkeypatch)
     assert titles == ['Year Overview']
     assert widget.figure.axes[0].get_title() == ''
     widget.close()
+
+
+def test_table_is_a_view_of_the_chart_tab(window):
+    chart = window.chart_widget
+    combo = chart.chart_type_combo
+    assert [combo.itemData(i) for i in range(combo.count())] == KINDS + ['table']
+    assert window.preview_tabs.count() == 3  # Chart, logs, archive
+
+    show_table(window)
+
+    assert window.preview_table.isVisible()
+    assert not chart.canvas.isVisible()
+    assert not chart.export_btn.isVisible()
+    assert not chart.show_all_btn.isVisible()
+
+    select(combo, 'bar')
+    assert chart.canvas.isVisible()
+    assert chart.export_btn.isVisible()
+
+
+def test_year_selector_is_above_the_cards(window):
+    selector = window.year_combo.mapTo(window, QPoint(0, 0)).y()
+    cards = window.quick_stats.mapTo(window, QPoint(0, 0)).y()
+
+    assert selector < cards
+
+
+def box(widget, window):
+    return QRect(widget.mapTo(window, QPoint(0, 0)), widget.size())
+
+
+def test_year_selector_sits_with_the_cards_it_filters(window):
+    process = box(window.process_btn, window)
+    selector = box(window.year_combo, window)
+    card = box(window.quick_stats.total_card, window)
+
+    assert card.top() - selector.bottom() < selector.top() - process.bottom()
+    assert card.left() == process.left()  # The cards reach the edge of the window content
+
+
+def open_from_table(window, row=1):
+    show_table(window)
+    window.preview_table.setCurrentCell(row, 0)
+    QTest.keyClick(window.preview_table, Qt.Key_Return)
+
+
+def test_back_forgets_the_table_after_the_year_changes(window):
+    chart = window.chart_widget
+    select(chart.chart_type_combo, 'pie')
+    open_from_table(window)
+
+    select(window.year_combo, 2025)
+    chart.on_category_chosen('Food')
+    chart.show_all_btn.click()
+
+    assert chart.chart_type_combo.currentData() == 'pie'
+
+
+def test_new_data_forgets_the_table_a_category_was_opened_from(app):
+    widget = make_widget(data=make_data())
+    table = QTableWidget()
+    widget.set_table(table)
+    select(widget.chart_type_combo, 'table')
+    widget.update_chart(make_data(), category_filter='Home')
+    widget.leave_table()
+
+    widget.update_chart(make_data())
+    widget.update_chart(make_data(), category_filter='Home')
+    widget.on_show_all_clicked()
+
+    assert widget.chart_type_combo.currentData() == 'bar'
+
+
+def test_a_category_opened_from_a_chart_does_not_go_back_to_the_table(app):
+    widget = make_widget(data=make_data())
+    widget.set_table(QTableWidget())
+    select(widget.chart_type_combo, 'table')
+    widget.update_chart(make_data(), category_filter='Home')
+    widget.leave_table()
+
+    widget.update_chart(make_data(), category_filter='Food')
+    widget.leave_table()  # Already on a chart
+    widget.on_show_all_clicked()
+
+    assert widget.chart_type_combo.currentData() == 'bar'
+
+
+def test_choosing_a_month_keeps_back_to_the_table(window):
+    chart = window.chart_widget
+    select(chart.chart_type_combo, 'pie')
+    open_from_table(window)
+
+    select(chart.month_combo, 2)
+    assert chart.figure.axes[0].get_title() == 'Subcategories Breakdown (February) - Food'
+    chart.show_all_btn.click()
+
+    assert chart.chart_type_combo.currentData() == 'table'
+
+
+def test_escape_returns_to_the_table_like_back(window):
+    chart = window.chart_widget
+    select(chart.chart_type_combo, 'pie')
+    open_from_table(window)
+
+    QTest.keyClick(chart.show_all_btn, Qt.Key_Escape)
+
+    assert filters(window) == (None, None)
+    assert chart.chart_type_combo.currentData() == 'table'
+    assert window.preview_table.hasFocus()
+    assert not window.preview_table.selectedItems()
+
+    select(chart.chart_type_combo, 'pie')
+    chart.on_category_chosen('Food')
+    chart.show_all_btn.click()
+    assert chart.chart_type_combo.currentData() == 'pie'
+
+
+def test_escape_after_a_click_on_the_chart_stays_on_the_chart(window):
+    chart = window.chart_widget
+    chart.on_category_chosen('Food')
+
+    QTest.keyClick(chart.show_all_btn, Qt.Key_Escape)
+
+    assert filters(window) == (None, None)
+    assert chart.chart_type_combo.currentData() == 'bar'
+
+
+def test_escape_without_a_category_clears_the_table_selection(window):
+    show_table(window)
+    window.preview_table.selectRow(1)
+
+    QTest.keyClick(window.preview_table, Qt.Key_Escape)
+
+    assert not window.preview_table.selectedItems()
+    assert window.statusBar().currentMessage() == 'Selection cleared'
+
+
+@pytest.mark.parametrize('key', [Qt.Key_Return, Qt.Key_Enter])
+def test_enter_on_the_back_button_goes_back(window, key):
+    open_from_table(window)
+
+    QTest.keyClick(window.chart_widget.show_all_btn, key)
+
+    assert filters(window) == (None, None)
+    assert window.chart_widget.chart_type_combo.currentData() == 'table'
+
+
+def test_switching_to_the_table_and_back_does_not_shrink_the_chart(window):
+    window.hide()
+    window.setAttribute(Qt.WA_DontShowOnScreen)  # So the screen does not limit the size
+    window.resize(1400, 1100)
+    window.show()
+    QApplication.processEvents()
+    chart = window.chart_widget
+    height = chart.canvas.height()
+
+    for _ in range(3):
+        select(chart.chart_type_combo, 'table')
+        QApplication.processEvents()
+        select(chart.chart_type_combo, 'bar')
+        QApplication.processEvents()
+
+    assert chart.canvas.height() == height
+
+
+def test_amounts_stay_inside_the_plot_at_the_narrowest_window(window):
+    window.resize(1, 800)  # The layout stops it at the minimum size
+    QApplication.processEvents()
+    chart = window.chart_widget
+
+    select(window.year_combo, 2025)
+    select(window.year_combo, 'all')  # Draws the bars again at this size
+    chart.canvas.draw()
+
+    # Without fonts (CI runs offscreen) the window cannot get this narrow, so state the minimum too
+    assert chart.canvas.minimumWidth() == chart_widget.FLAT_MONTHS_WIDTH
+    ax = chart.figure.axes[0]
+    frame = ax.get_window_extent()
+    amounts = [t for t in ax.texts if '₪' in t.get_text()]
+    assert amounts
+    assert all(t.get_window_extent().y1 <= frame.y1 for t in amounts)
+
+
+@pytest.mark.parametrize('action, label', [
+    (lambda window: None, 'Back to table'),
+    (lambda window: select(window.chart_widget.month_combo, 2), 'Back to table'),
+    (lambda window: select(window.chart_widget.chart_type_combo, 'trend'), 'Back'),
+])
+def test_back_says_that_it_returns_to_the_table(window, action, label):
+    select(window.chart_widget.chart_type_combo, 'pie')
+    open_from_table(window)
+
+    action(window)
+
+    assert window.chart_widget.show_all_btn.text() == label
+
+
+@pytest.mark.parametrize('leave', [
+    lambda window: select(window.year_combo, 2025),
+    lambda window: QTest.keyClick(window.chart_widget.show_all_btn, Qt.Key_Escape),
+])
+def test_back_drops_the_table_from_its_label_with_the_way_back(window, leave):
+    open_from_table(window)
+
+    leave(window)
+
+    assert window.chart_widget.show_all_btn.text() == 'Back'
+
+
+def test_back_does_not_mention_the_table_after_a_click_on_the_chart(window):
+    window.chart_widget.on_category_chosen('Food')
+
+    assert window.chart_widget.show_all_btn.text() == 'Back'
+
+
+def test_the_toolbar_stays_in_place_in_the_table_view(window):
+    chart = window.chart_widget
+    window.preview_tabs.setCurrentWidget(chart)
+    QApplication.processEvents()
+    before = box(chart.chart_type_combo, window), box(chart.stack, window)
+
+    select(chart.chart_type_combo, 'table')
+    QApplication.processEvents()
+
+    assert (box(chart.chart_type_combo, window), box(chart.stack, window)) == before
+
+
+class Later(date):
+    """A today on which every month of the test data is over."""
+
+    @classmethod
+    def today(cls):
+        return cls(2030, 1, 1)
+
+
+def test_the_change_card_compares_the_selected_year_with_the_one_before(window, monkeypatch):
+    monkeypatch.setattr(gui_app, 'date', Later)
+
+    select(window.year_combo, 2025)
+
+    assert window.quick_stats.change_card.title_label.text() == 'Spending vs 2024'
+    assert window.quick_stats.change_value.text() != '-'
+
+
+def test_all_years_has_no_comparison_when_the_dashboard_has_one_year(window, monkeypatch):
+    rows = make_data((2025,)).to_dict('records')
+    monkeypatch.setattr(gui_app, 'read_dashboard_records', lambda path: rows)
+
+    window.load_dashboard_data()
+
+    assert window.year_combo.currentData() == 'all'
+    assert window.quick_stats.change_card.title_label.text() == 'Spending change'
+
+
+def test_new_results_of_one_year_are_shown_without_a_comparison(window, monkeypatch):
+    monkeypatch.setattr(gui_app, 'is_file_locked', lambda path: True)
+    monkeypatch.setattr(gui_app.QMessageBox, 'warning', lambda *a: None)
+
+    window.processing_finished(records(('Home', 11, 1, 2025)), True)
+
+    assert window.quick_stats.change_card.title_label.text() == 'Spending change'
+
+
+@pytest.mark.parametrize('language', ['he', 'en'])
+@pytest.mark.parametrize('size', [(1180, 560), (1900, 380), (700, 420)])
+@pytest.mark.parametrize('category', [None, 'Home'])
+def test_amounts_above_the_bars_stay_inside_the_plot(app, language, size, category):
+    widget = make_widget(language)
+    widget.resize(*size)
+    widget.show()
+    app.processEvents()
+    widget.update_chart(make_data(), category_filter=category)
+    widget.canvas.draw()
+
+    ax = widget.figure.axes[0]
+    frame = ax.get_window_extent()
+    amounts = [t for t in ax.texts if '₪' in t.get_text()]
+    assert amounts
+    assert all(t.get_window_extent().y1 <= frame.y1 for t in amounts)
+    if language == 'he' and category:  # Horizontal bars, so the amounts run along x
+        assert all(frame.x0 <= t.get_window_extent().x0 for t in amounts)
+        assert all(t.get_window_extent().x1 <= frame.x1 for t in amounts)
 
 
 def low_data():

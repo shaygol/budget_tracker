@@ -8,9 +8,17 @@ if getattr(sys, 'frozen', False):
 else:
     BASE_DIR = Path(__file__).parent.parent.resolve()
 
-# App version (read from VERSION file, fallback to 'dev')
-_version_file = BASE_DIR / 'VERSION'
-APP_VERSION = _version_file.read_text(encoding='utf-8').strip() if _version_file.exists() else 'dev'
+
+def read_version() -> str:
+    """The version in the VERSION file, or 'dev' when there is none."""
+    # A onefile exe unpacks its data files to _MEIPASS, not next to the executable
+    for folder in (getattr(sys, '_MEIPASS', None), BASE_DIR):
+        if folder and (path := Path(folder) / 'VERSION').exists():
+            return path.read_text(encoding='utf-8').strip()
+    return 'dev'
+
+
+APP_VERSION = read_version()
 
 # User Files Directory
 USER_FILES_DIR = BASE_DIR / 'UserFiles'
