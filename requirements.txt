@@ -4,7 +4,9 @@ openpyxl  # Excel file reading and writing
 pypdf  # Text-based PDF extraction for transaction imports
 pdfplumber  # Layout-aware PDF parsing for credit card statements
 PyQt5>=5.15.0  # Modern GUI framework
-matplotlib>=3.7.0  # Charts and graphs generation
+# 3.11 reorders right-to-left text itself, so text reordered here would draw backwards
+matplotlib>=3.7.0,<3.11  # Charts and graphs generation
+python-bidi>=0.6  # Right-to-left text order in charts
 
 # Testing
 pytest>=7.0.0  # Testing framework
